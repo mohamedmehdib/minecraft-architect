@@ -1,0 +1,2696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title><!--__BUILD_TITLE__--></title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #dceaf7;
+      user-select: none;
+    }
+    #canvas-container { width: 100%; height: 100%; position: relative; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://esm.sh/three@0.170.0",
+      "three/addons/": "https://esm.sh/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+
+  <script id="embedded-build" type="application/octet-stream+gzip"><!--__EMBEDDED_BUILD_DATA__--></script>
+  <script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+
+// ---------------------------------------------------------------------------
+// Shared Uniforms (Time, Cloud Shadows, Night Windows, Wind Sway)
+// ---------------------------------------------------------------------------
+const sharedUniforms = {
+  uTime: { value: 0 },
+  uNightMix: { value: 0 },
+  uGoldenMix: { value: 0 },
+  uCloudSpeed: { value: 0.45 },
+};
+
+const AO_CURVE = [1.0, 0.80, 0.62, 0.45];
+const textureCache = new Map();
+
+function seededRand(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+// ---------------------------------------------------------------------------
+// Unified Deterministic Terrain Math (Matches builder_lib.py Bit-for-Bit)
+// ---------------------------------------------------------------------------
+function terrainCoastZ(x, spec) {
+  const p = spec.terrain_params || spec;
+  return (
+    (p.coast_z ?? 170)
+    + (p.coast_amp1 ?? 18) * Math.sin(x * (p.coast_freq1 ?? 0.0085) + (p.coast_phase1 ?? 0.2))
+    + (p.coast_amp2 ?? 10) * Math.cos(x * (p.coast_freq2 ?? 0.022) + (p.coast_phase2 ?? -0.6))
+    + (p.coast_amp3 ?? 4.5) * Math.sin(x * (p.coast_freq3 ?? 0.055))
+  );
+}
+
+function terrainInlandDist(x, z, spec) {
+  const p = spec.terrain_params || spec;
+  const cz = terrainCoastZ(x, spec);
+  let inland = cz - z;
+  const coves = p.coves || [];
+  for (let i = 0; i < coves.length; i++) {
+    const [cvx, cvz, crx, crz, cdep] = coves[i];
+    const d = Math.hypot((x - cvx) / Math.max(1, crx), (z - cvz) / Math.max(1, crz));
+    if (d < 1.0) inland -= Math.pow(1.0 - d, 1.6) * cdep;
+  }
+  return inland;
+}
+
+function evalTerrainY(x, z, spec) {
+  const arch = spec.archetype || "coastal_headland";
+  const p = spec.terrain_params || spec;
+  const sea = spec.sea_level ?? p.sea_level ?? 6;
+
+  if (arch === "peninsula") {
+    const cuts = spec.terrain_cutouts || [];
+    for (let i = 0; i < cuts.length; i++) {
+      const c = cuts[i];
+      if (x >= c[0] && x <= c[2] && z >= c[1] && z <= c[3]) return c.length > 4 ? c[4] : 2;
+    }
+
+    const cx = p.cx ?? 112.0;
+    const cz = p.cz ?? 76.0;
+    const rx = p.rx ?? 250.0;
+    const rz = p.rz ?? 170.0;
+    const peakH = p.peak_height ?? 46.0;
+    const cliffH = p.cliff_height ?? 12.0;
+    const flareSlope = p.flare_slope ?? 1.0;
+    const kSh = p.shoulder_blend ?? 72.0;
+    const kNose = p.nose_blend ?? 42.0;
+
+    // Single C-infinity smooth coastline SDF (ZERO piecewise branches, ZERO shoulder notches!)
+    const backRaw = cz - z;
+    const smoothBack = 0.5 * (backRaw + Math.sqrt(backRaw * backRaw + kSh * kSh));
+    const halfW = Math.max(40.0, rx + flareSlope * (smoothBack - 0.5 * kSh));
+
+    const fwdRaw = z - cz;
+    const smoothFwd = 0.5 * (fwdRaw + Math.sqrt(fwdRaw * fwdRaw + kNose * kNose));
+    const nxS = (x - cx) / halfW;
+    const nzS = smoothFwd / Math.max(1.0, rz);
+    const nz = (z - cz) / Math.max(1.0, rz);
+
+    const coastWarp = (
+      0.032 * Math.sin(x * 0.011 + z * 0.009 + 0.4)
+      + 0.022 * Math.cos(x * 0.019 - z * 0.017 - 0.7)
+      + 0.012 * Math.sin(x * 0.037 + z * 0.031 + 1.1)
+    );
+    let r = Math.hypot(nxS, nzS) - coastWarp;
+
+    const coves = p.coves || [];
+    for (let i = 0; i < coves.length; i++) {
+      const [cvx, cvz, crx, crz, cdep] = coves[i];
+      const d = Math.hypot((x - cvx) / Math.max(1, crx), (z - cvz) / Math.max(1, crz));
+      if (d < 1.0) r += Math.pow(1.0 - d, 1.55) * cdep;
+    }
+
+    if (r >= 0.96) {
+      const tSea = clamp((1.16 - r) / 0.20, 0, 1);
+      return Math.floor(tSea * tSea * sea);
+    }
+
+    const crag = 1.4 * (0.6 * Math.sin(x * 0.055 + z * 0.048) + 0.4 * Math.cos(x * 0.11 - z * 0.09));
+    if (r >= 0.82) {
+      const tC = (0.96 - r) / 0.14;
+      const steep = Math.pow(tC, 0.72);
+      return Math.floor(sea + steep * cliffH + crag * (0.3 + 0.7 * tC));
+    }
+
+    const uRadial = clamp((0.82 - r) / 0.62, 0, 1);
+    const uSmooth = uRadial * uRadial * (3.0 - 2.0 * uRadial);
+    const ridge = 2.6 * Math.sin(x * 0.014 + z * 0.011) + 1.5 * Math.cos(x * 0.029 - z * 0.023);
+    const headlandH = sea + cliffH + uSmooth * (peakH - cliffH) + ridge * (0.25 + 0.75 * uSmooth);
+
+    let rawH = headlandH;
+    if (nz < -0.22) {
+      const bt = clamp((-nz - 0.22) / 0.95, 0, 1);
+      const bst = bt * bt * (3.0 - 2.0 * bt);
+      const ridgeProfile = clamp((0.82 - r) / 0.62, 0, 1);
+      const ridgeS = ridgeProfile * ridgeProfile * (3.0 - 2.0 * ridgeProfile);
+      const backHills = (
+        sea + cliffH
+        + ridgeS * (
+          16.0
+          + 6.5 * Math.sin(x * 0.012 + z * 0.0085)
+          + 4.5 * Math.cos(x * 0.021 - z * 0.0145)
+          + 2.4 * Math.sin(x * 0.036 + z * 0.026)
+        )
+      );
+      rawH = headlandH * (1.0 - bst) + backHills * bst;
+    }
+
+    const stepSize = p.terrace_step ?? 2.0;
+    const q = rawH / stepSize;
+    const qi = Math.floor(q);
+    const qf = q - qi;
+    const softStep = qi + (qf < 0.35 ? 0.0 : Math.min(1.0, (qf - 0.35) / 0.35));
+    return Math.floor(softStep * stepSize);
+  }
+
+  if (arch === "terraced_coastal_mountain") {
+    const cuts = spec.terrain_cutouts || [];
+    for (let i = 0; i < cuts.length; i++) {
+      const c = cuts[i];
+      if (x >= c[0] && x <= c[2] && z >= c[1] && z <= c[3]) return c.length > 4 ? c[4] : 2;
+    }
+
+    const inland = terrainInlandDist(x, z, spec);
+    const seabedSpan = p.seabed_span ?? 34.0;
+    if (inland <= 0) {
+      const t = clamp(1.0 + inland / Math.max(1, seabedSpan), 0, 1);
+      return Math.floor(t * t * sea);
+    }
+
+    const cliffW = p.cliff_width ?? 22.0;
+    const cliffH = p.cliff_height ?? 18.0;
+    const crag = (p.crag_amp ?? 1.8) * (0.62 * Math.sin(x * 0.045 + z * 0.038) + 0.38 * Math.cos(x * 0.095 - z * 0.075));
+    if (inland < cliffW) {
+      const t = inland / Math.max(1, cliffW);
+      const steep = Math.pow(t, 0.72);
+      return Math.floor(sea + steep * cliffH + crag * (0.3 + 0.7 * t));
+    }
+
+    const crestInland = p.crest_inland ?? 190.0;
+    const peakH = p.peak_height ?? 84.0;
+    const terraceCount = Math.max(4, p.terrace_count ?? 10);
+    const contourWarp = 9.5 * Math.sin(x * 0.0082 + 0.4) + 5.2 * Math.cos(x * 0.0195 - 0.9) + 2.4 * Math.sin(x * 0.044 + z * 0.012);
+    const ridgeHMod = 5.0 * Math.sin(x * 0.0055 - 0.3) + 3.0 * Math.cos(x * 0.014 + 0.8);
+    const effInland = inland - cliffW + contourWarp;
+    const slopeSpan = Math.max(20.0, crestInland - cliffW);
+
+    if (effInland <= slopeSpan) {
+      const u = clamp(effInland / slopeSpan, 0, 1);
+      const uProf = u * 0.82 + (u * u * (3.0 - 2.0 * u)) * 0.18;
+      const scaled = uProf * terraceCount;
+      const idx = Math.floor(scaled);
+      const frac = scaled - idx;
+      const wallT = Math.min(1.0, frac / 0.16);
+      const wallS = wallT * wallT * (3.0 - 2.0 * wallT);
+      const steppedU = (idx + wallS) / terraceCount;
+      const rise = peakH - cliffH + ridgeHMod * (0.25 + 0.75 * u);
+      return Math.floor(sea + cliffH + steppedU * rise);
+    }
+
+    const backDist = effInland - slopeSpan;
+    const backPlateau = p.back_plateau ?? 22.0;
+    const summitY = sea + peakH + ridgeHMod;
+    if (backDist <= backPlateau) {
+      return Math.floor(summitY + 1.2 * Math.sin(x * 0.025 + z * 0.02));
+    }
+
+    const bd = backDist - backPlateau;
+    const valleyDrop = p.back_drop ?? 42.0;
+    const valleySpan = p.back_span ?? 260.0;
+    const bt = clamp(bd / Math.max(1, valleySpan), 0, 1);
+    const bst = bt * bt * (3.0 - 2.0 * bt);
+    const hills = (9.5 * Math.sin(x * 0.0072 + z * 0.0064) + 6.0 * Math.cos(x * 0.0155 - z * 0.0132) + 3.2 * Math.sin(x * 0.031 + z * 0.027)) * (0.25 + 0.75 * bst);
+    return Math.floor(Math.max(sea + 10.0, summitY - bst * valleyDrop + hills));
+  }
+
+  if (arch === "coastal_headland") {
+    const inland = terrainInlandDist(x, z, spec);
+    const cragAmp = p.crag_amp ?? 2.0;
+    const crag = cragAmp * (0.62 * Math.sin(x * 0.045 + z * 0.038) + 0.38 * Math.cos(x * 0.095 - z * 0.075));
+    const seabedSpan = p.seabed_span ?? 26.0;
+    if (inland <= 0) {
+      const t = clamp(1.0 + inland / Math.max(1, seabedSpan), 0, 1);
+      return Math.floor(t * t * sea);
+    }
+    const cliffW = p.cliff_width ?? 22.0;
+    const cliffH = p.cliff_height ?? 23.0;
+    if (inland < cliffW) {
+      const t = inland / Math.max(1, cliffW);
+      const steep = Math.pow(t, 0.78);
+      return Math.floor(sea + steep * cliffH + crag * (0.35 + 0.65 * t));
+    }
+    const inlandSpan = p.inland_span ?? 140.0;
+    const inlandRise = p.inland_rise ?? 15.0;
+    const hillAmp = p.inland_hill_amp ?? 8.0;
+    const t2 = clamp((inland - cliffW) / Math.max(1, inlandSpan), 0, 1);
+    const st2 = t2 * t2 * (3 - 2 * t2);
+    const rolling = hillAmp * (0.55 * Math.sin(x * 0.013 + z * 0.010) + 0.45 * Math.cos(x * 0.021 - z * 0.017)) * st2;
+    return Math.floor(sea + cliffH + st2 * inlandRise + rolling + crag * 0.3);
+  }
+
+  if (arch === "inland_basin" || arch === "inland_hills") {
+    const baseY = p.base_y ?? 2;
+    const hillAmp = p.hill_amp ?? (arch === "inland_basin" ? 0 : 14);
+    const cx = p.cx ?? 104, cz = p.cz ?? 104, flatR = p.flat_radius ?? 110;
+    const dist = Math.hypot(x - cx, z - cz);
+    const blend = smoothstep(flatR, flatR + 90, dist);
+    const h = baseY + blend * hillAmp * (0.55 + 0.30 * Math.sin(x * 0.015 + z * 0.012) + 0.15 * Math.cos(x * 0.032 - z * 0.028));
+    return Math.floor(Math.max(0, h));
+  }
+
+  const cx = p.cx ?? 104, cz = p.cz ?? 104, rx = p.rx ?? 92, rz = p.rz ?? 86, peak = p.peak_height ?? 34;
+  const nx = (x - cx) / Math.max(1, rx), nz = (z - cz) / Math.max(1, rz);
+  const ang = Math.atan2(nz, nx);
+  const warp = 0.10 * Math.sin(ang * 2 + 0.5) + 0.06 * Math.cos(ang * 3 - 0.8);
+  const r = Math.hypot(nx, nz) - warp;
+  const st = smoothstep(1.12, 0.47, r);
+  return Math.floor(st * peak);
+}
+
+// ---------------------------------------------------------------------------
+// Procedural 16x16 Classic Minecraft Pixel-Art Texture Generator (NearestFilter)
+// ---------------------------------------------------------------------------
+function makePixelTexture(blockId, rgb, shape = "cube") {
+  const key = `${blockId}|${shape}`;
+  if (textureCache.has(key)) return textureCache.get(key);
+
+  const S = 16;
+  const canvas = document.createElement("canvas");
+  canvas.width = S;
+  canvas.height = S;
+  const ctx = canvas.getContext("2d");
+  const rand = seededRand(blockId.split("").reduce((a, c) => a * 31 + c.charCodeAt(0), 13));
+
+  const [r0, g0, b0] = rgb;
+  const setPx = (x, y, r, g, b, a = 1) => {
+    ctx.fillStyle = `rgba(${clamp(Math.round(r), 0, 255)},${clamp(Math.round(g), 0, 255)},${clamp(Math.round(b), 0, 255)},${a})`;
+    ctx.fillRect(x, y, 1, 1);
+  };
+
+  if (blockId === "clock_face" || shape === "clock_face") {
+    ctx.clearRect(0, 0, S, S);
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const d = Math.hypot(x - 7.5, y - 7.5);
+        if (d <= 7.8) {
+          if (d >= 6.4) {
+            const sh = (x + y < 14) ? 1.08 : 0.85;
+            setPx(x, y, 224 * sh, 184 * sh, 56 * sh, 1);
+          } else setPx(x, y, 250, 246, 232, 1);
+        }
+      }
+    }
+    setPx(7, 2, 24, 28, 36, 1); setPx(8, 2, 24, 28, 36, 1);
+    setPx(13, 7, 24, 28, 36, 1); setPx(13, 8, 24, 28, 36, 1);
+    setPx(7, 13, 24, 28, 36, 1); setPx(8, 13, 24, 28, 36, 1);
+    setPx(2, 7, 24, 28, 36, 1); setPx(2, 8, 24, 28, 36, 1);
+    setPx(6, 7, 20, 24, 32, 1); setPx(5, 6, 20, 24, 32, 1); setPx(4, 5, 20, 24, 32, 1);
+    setPx(9, 7, 20, 24, 32, 1); setPx(10, 6, 20, 24, 32, 1); setPx(11, 5, 20, 24, 32, 1); setPx(12, 4, 20, 24, 32, 1);
+    ctx.fillStyle = "#b45309";
+    ctx.fillRect(7, 7, 2, 2);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    textureCache.set(key, tex);
+    return tex;
+  }
+
+  if (blockId === "sign_plate" || shape === "sign_plate") {
+    ctx.fillStyle = "#1d4ed8"; ctx.fillRect(0, 0, S, S);
+    ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 1; ctx.strokeRect(1.5, 1.5, S - 3, S - 3);
+    ctx.fillStyle = "#f8fafc"; ctx.fillRect(3, 5, 10, 2); ctx.fillRect(4, 9, 8, 2);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    textureCache.set(key, tex);
+    return tex;
+  }
+
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const n = (rand() - 0.5) * 16;
+      setPx(x, y, r0 + n, g0 + n, b0 + n, 1);
+    }
+  }
+
+  if (blockId.includes("brick")) {
+    for (let y = 0; y < S; y++) {
+      const off = (Math.floor(y / 4) % 2) * 4;
+      for (let x = 0; x < S; x++) {
+        if (y % 4 === 0 || (x + off) % 8 === 0) setPx(x, y, r0 * 0.74, g0 * 0.74, b0 * 0.74, 1);
+      }
+    }
+  } else if (blockId === "zellige_tile") {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const d = Math.abs(x - 7.5) + Math.abs(y - 7.5);
+        if (d < 2.2) setPx(x, y, 224, 184, 68, 1);
+        else if (d < 4.2) setPx(x, y, 240, 238, 234, 1);
+        else if (d < 6.4) setPx(x, y, 36, 138, 168, 1);
+        else setPx(x, y, 26, 86, 168, 1);
+      }
+    }
+  } else if (blockId === "flagstone" || blockId.startsWith("cobblestone")) {
+    for (let y = 0; y < S; y++) {
+      const off = (Math.floor(y / 4) % 2) * 3;
+      for (let x = 0; x < S; x++) {
+        const seam = y % 4 === 0 || (x + off) % 6 === 0;
+        const n = (rand() - 0.5) * 18;
+        const f = seam ? 0.72 : 1.0;
+        setPx(x, y, r0 * f + n, g0 * f + n, b0 * f + n, 1);
+      }
+    }
+  } else if (blockId.startsWith("cliff_") || blockId === "terrain_atlas") {
+    for (let y = 0; y < S; y++) {
+      const strata = (y % 4 === 0) ? 0.88 : (y % 4 === 2 ? 1.04 : 0.96);
+      for (let x = 0; x < S; x++) {
+        const n = (rand() - 0.5) * 20;
+        setPx(x, y, r0 * strata + n, g0 * strata + n, b0 * strata + n, 1);
+      }
+    }
+  } else if (blockId.startsWith("lime_plaster")) {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const n = (rand() - 0.5) * 9;
+        setPx(x, y, r0 + n, g0 + n, b0 + n, 1);
+      }
+    }
+  } else if (blockId === "sandstone_ochre" || blockId === "carved_stone") {
+    const isCarved = blockId === "carved_stone";
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const band = y % 8 === 0 || (isCarved && (x % 4 === 0 || y % 4 === 0));
+        const n = (rand() - 0.5) * 14;
+        const f = band ? 0.84 : 1.0;
+        setPx(x, y, r0 * f + n, g0 * f + n, b0 * f + n, 1);
+      }
+    }
+  } else if (blockId.startsWith("woven_rug_")) {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const border = x <= 1 || x >= S - 2 || y <= 1 || y >= S - 2;
+        const diamond = Math.abs(x - 8) + Math.abs(y - 8) === 4;
+        if (border) setPx(x, y, 228, 190, 72, 1);
+        else if (diamond) setPx(x, y, 242, 236, 222, 1);
+        else setPx(x, y, r0, g0, b0, 1);
+      }
+    }
+  } else if (blockId === "mashrabiya" || blockId === "mashrabiya_cedar") {
+    ctx.clearRect(0, 0, S, S);
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const frame = x <= 1 || y <= 1 || x >= S - 2 || y >= S - 2;
+        const lattice = ((x + y) % 4 === 0) || ((x - y + 16) % 4 === 0);
+        if (frame || lattice) setPx(x, y, r0, g0, b0, 1);
+        else setPx(x, y, 16, 26, 44, 0.48);
+      }
+    }
+  } else if (blockId.startsWith("studded_door_")) {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const frame = x <= 1 || x >= S - 2 || y <= 1 || y >= S - 2;
+        const f = frame ? 0.78 : (x % 4 === 0 ? 0.88 : 1.04);
+        setPx(x, y, r0 * f, g0 * f, b0 * f, 1);
+      }
+    }
+    for (let sy = 3; sy <= 12; sy += 3) {
+      for (let sx = 3; sx <= 12; sx += 3) {
+        if ((sx + sy) % 2 === 0) setPx(sx, sy, 14, 20, 32, 1);
+      }
+    }
+    ctx.fillStyle = "#f5c542"; ctx.fillRect(7, 7, 2, 2);
+  } else if (blockId === "dark_oak_door" || blockId === "oak_door") {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const frame = x <= 1 || x >= S - 2 || y <= 1 || y >= S - 2 || x === 7 || x === 8;
+        const f = frame ? 0.78 : 1.05;
+        setPx(x, y, r0 * f, g0 * f, b0 * f, 1);
+      }
+    }
+    ctx.fillStyle = "#f5c542"; ctx.fillRect(12, 8, 2, 2);
+  } else if (blockId === "t2_window") {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const frame = x <= 1 || x >= S - 2 || y <= 1 || y >= S - 2 || x === 7 || x === 8;
+        if (frame) setPx(x, y, r0, g0, b0, 1);
+        else setPx(x, y, r0 * 0.42, g0 * 0.48, b0 * 0.56, 1);
+      }
+    }
+  } else if (blockId.includes("terracotta")) {
+    for (let y = 0; y < S; y++) {
+      const row = Math.floor(y / 4);
+      for (let x = 0; x < S; x++) {
+        const wave = Math.sin(((x + (row % 2) * 2) / 4) * Math.PI);
+        const f = y % 4 === 0 ? 0.74 : 0.92 + wave * 0.14;
+        setPx(x, y, r0 * f, g0 * f, b0 * f, 1);
+      }
+    }
+  } else if (blockId === "limestone" || blockId === "cream_plaster" || blockId === "warm_plaster") {
+    for (let y = 0; y < S; y++) {
+      const seamH = y % 8 === 0;
+      const off = (Math.floor(y / 8) % 2) * 8;
+      for (let x = 0; x < S; x++) {
+        const n = (rand() - 0.5) * 10;
+        const f = seamH || (x + off) % 16 === 0 ? 0.88 : 1.0;
+        setPx(x, y, r0 * f + n, g0 * f + n, b0 * f + n, 1);
+      }
+    }
+  } else if (blockId === "promenade_tile") {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const border = x === 0 || y === 0 || x === 7 || y === 7;
+        const f = border ? 0.86 : ((Math.floor(x / 8) + Math.floor(y / 8)) % 2 === 0 ? 1.02 : 0.96);
+        setPx(x, y, r0 * f, g0 * f, b0 * f, 1);
+      }
+    }
+  } else if (blockId.startsWith("awning_") || blockId === "reed_awning") {
+    for (let x = 0; x < S; x++) {
+      const weave = x % 2 === 0 ? 0.90 : 1.04;
+      for (let y = 0; y < S; y++) {
+        const hem = y >= 14 ? 0.82 : 1.0;
+        setPx(x, y, r0 * weave * hem, g0 * weave * hem, b0 * weave * hem, 1);
+      }
+    }
+  } else if (blockId.includes("plank") || blockId.includes("oak_stairs") || blockId.includes("oak_slab") || blockId === "oak_fence") {
+    for (let y = 0; y < S; y++) {
+      const seam = y % 4 === 0;
+      for (let x = 0; x < S; x++) {
+        const g = (rand() - 0.5) * 12;
+        if (seam) setPx(x, y, r0 * 0.72, g0 * 0.72, b0 * 0.72, 1);
+        else setPx(x, y, r0 + g, g0 + g, b0 + g, 1);
+      }
+    }
+  } else if (blockId.includes("pillar") || blockId.includes("log") || blockId === "bark_dark") {
+    for (let x = 0; x < S; x++) {
+      const flute = x % 4 === 0 ? 0.84 : x % 4 === 2 ? 1.06 : 0.96;
+      for (let y = 0; y < S; y++) {
+        const n = (rand() - 0.5) * 8;
+        setPx(x, y, r0 * flute + n, g0 * flute + n, b0 * flute + n, 1);
+      }
+    }
+  } else if (blockId === "iron_bars" || blockId === "wrought_iron" || blockId === "blue_fence") {
+    if (shape === "fence") {
+      ctx.clearRect(0, 0, S, S);
+      for (let y = 0; y < S; y++) {
+        for (let x = 0; x < S; x++) {
+          if (y <= 1 || y >= 14 || x % 4 === 0 || y === 7) setPx(x, y, r0, g0, b0, 1);
+        }
+      }
+    }
+  } else if (blockId === "bougainvillea" || blockId === "bougainvillea_light") {
+    ctx.clearRect(0, 0, S, S);
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const r = rand();
+        if (r < 0.14) continue;
+        if (r < 0.34) setPx(x, y, 52 + rand() * 16, 98 + rand() * 20, 44 + rand() * 12, 1);
+        else {
+          const n = (rand() - 0.5) * 30;
+          setPx(x, y, r0 + n, g0 + n, b0 + n, 1);
+        }
+      }
+    }
+  } else if (blockId.includes("leaves") || blockId.includes("foliage")) {
+    ctx.clearRect(0, 0, S, S);
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        if (rand() < 0.15) continue;
+        const n = (rand() - 0.5) * 24;
+        setPx(x, y, r0 + n, g0 + n, b0 + n, 1);
+      }
+    }
+  } else if (blockId === "glass" || blockId === "glass_pane" || blockId === "shop_glass") {
+    ctx.clearRect(0, 0, S, S);
+    const isShop = blockId === "shop_glass";
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const frame = x === 0 || y === 0 || x === S - 1 || y === S - 1;
+        const glint = (x + y === 6 || x + y === 7 || x + y === 22) && x > 2 && x < 13;
+        if (frame) setPx(x, y, isShop ? 90 : 215, isShop ? 78 : 235, isShop ? 62 : 246, 0.9);
+        else if (glint) setPx(x, y, 255, 255, 255, 0.52);
+        else setPx(x, y, r0, g0, b0, isShop ? 0.58 : 0.34);
+      }
+    }
+  } else if (shape === "lantern") {
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const iron = y < 3 || y > 12 || x < 3 || x > 12;
+        if (iron) setPx(x, y, 48, 54, 62, 1);
+        else setPx(x, y, 255, 224, 128, 1);
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  textureCache.set(key, tex);
+  return tex;
+}
+
+// ---------------------------------------------------------------------------
+// Shader Injections: Night Windows (Clean Sky — Zero Cloud Squares/Shadows, 100% Static Trees!)
+// ---------------------------------------------------------------------------
+function injectWorldShaders(mat, opts = {}) {
+  const { nightWindows = false } = opts;
+  if (!nightWindows) return;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = sharedUniforms.uTime;
+    shader.uniforms.uNightMix = sharedUniforms.uNightMix;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+        uniform float uTime;
+        varying float vWinSeed;`
+      )
+      .replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          vWinSeed = fract(sin(dot(instanceMatrix[3].xz, vec2(12.9898, 78.233))) * 43758.5453);
+        #else
+          vWinSeed = 0.0;
+        #endif`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+        uniform float uTime;
+        uniform float uNightMix;
+        varying float vWinSeed;`
+      )
+      .replace(
+        "#include <dithering_fragment>",
+        `if (uNightMix > 0.05 && vWinSeed > 0.52) {
+          float glow = smoothstep(0.15, 0.85, uNightMix) * (0.85 + 0.15 * sin(uTime * 1.7 + vWinSeed * 20.0));
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(1.18, 0.84, 0.42), glow);
+        }
+        #include <dithering_fragment>`
+      );
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Non-Cube Geometries
+// ---------------------------------------------------------------------------
+function makeStairGeometry() {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.5, -0.5); shape.lineTo(0.5, -0.5); shape.lineTo(0.5, 0.5);
+  shape.lineTo(0.0, 0.5); shape.lineTo(0.0, 0.0); shape.lineTo(-0.5, 0.0);
+  shape.closePath();
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 1.0, bevelEnabled: false });
+  geo.translate(0, 0, -0.5);
+  geo.rotateY(Math.PI / 2);
+  return geo;
+}
+
+function geometryForShape(shape) {
+  switch (shape) {
+    case "slab_bottom":
+    case "slab_top": return new THREE.BoxGeometry(1, 0.5, 1);
+    case "stair": return makeStairGeometry();
+    case "post": return new THREE.BoxGeometry(0.24, 1, 0.24);
+    case "fence": return new THREE.BoxGeometry(1.0, 0.94, 0.16);
+    case "pane": return new THREE.BoxGeometry(1.0, 1.0, 0.18);
+    case "sign_plate": return new THREE.BoxGeometry(0.92, 0.56, 0.08);
+    case "clock_face": return new THREE.BoxGeometry(3.8, 3.8, 0.22);
+    case "carpet": return new THREE.BoxGeometry(1, 0.08, 1);
+    case "lantern": return new THREE.BoxGeometry(0.42, 0.58, 0.42);
+    case "flower": return new THREE.BoxGeometry(0.32, 0.55, 0.32);
+    default: return new THREE.BoxGeometry(1, 1, 1);
+  }
+}
+
+function yOffsetForShape(shape) {
+  switch (shape) {
+    case "slab_bottom": return -0.25;
+    case "slab_top": return 0.25;
+    case "carpet": return -0.46;
+    case "lantern": return -0.21;
+    case "flower": return -0.225;
+    default: return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scene, Baked Shadow Renderer, Selective Bloom & Sky Dome
+// ---------------------------------------------------------------------------
+const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || window.innerWidth < 800;
+const TOD_PRESETS = [
+  { // 0: Sunlit Mediterranean Day
+    skyTop: new THREE.Color(0x226bc4), skyMid: new THREE.Color(0x7ab6ea), horizon: new THREE.Color(0xe6eef6),
+    sunCol: new THREE.Color(0xfff1d6), sunInt: 1.56, hemiSky: new THREE.Color(0xcbe7ff), hemiGnd: new THREE.Color(0x8c745c), hemiInt: 0.78,
+    elev: 38, azim: 42, exposure: 1.08, cloudOp: 0.88, nightMix: 0.0, goldenMix: 0.0, floorCol: new THREE.Color(0x0b3a68),
+  },
+  { // 1: Warm Golden Hour
+    skyTop: new THREE.Color(0x2c4b86), skyMid: new THREE.Color(0xd88864), horizon: new THREE.Color(0xf6c28b),
+    sunCol: new THREE.Color(0xffb466), sunInt: 1.65, hemiSky: new THREE.Color(0xffd4a8), hemiGnd: new THREE.Color(0x6b4f3d), hemiInt: 0.62,
+    elev: 12, azim: 68, exposure: 1.12, cloudOp: 0.78, nightMix: 0.15, goldenMix: 1.0, floorCol: new THREE.Color(0x0e2c4f),
+  },
+  { // 2: Starry Mediterranean Night
+    skyTop: new THREE.Color(0x050918), skyMid: new THREE.Color(0x101c3a), horizon: new THREE.Color(0x0d1730),
+    sunCol: new THREE.Color(0x8cb8ff), sunInt: 0.28, hemiSky: new THREE.Color(0x294478), hemiGnd: new THREE.Color(0x141824), hemiInt: 0.34,
+    elev: 28, azim: -35, exposure: 1.04, cloudOp: 0.18, nightMix: 1.0, goldenMix: 0.0, floorCol: new THREE.Color(0x041224),
+  },
+];
+
+const container = document.getElementById("canvas-container");
+const scene = new THREE.Scene();
+scene.background = TOD_PRESETS[0].horizon.clone();
+scene.fog = new THREE.FogExp2(TOD_PRESETS[0].horizon.getHex(), 0.00092);
+
+const camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.25, 3600);
+camera.position.set(40, 48, 260);
+
+let currentDPR = Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2.0);
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(currentDPR);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false; // Baked static shadows!
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+container.appendChild(renderer.domElement);
+
+// Lightweight Selective Bloom (active gently during Golden Hour & Night; zero blur in Day)
+let bloomEnabled = !isMobile;
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5)),
+  0.26, 0.38, 0.94
+);
+composer.addPass(bloomPass);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.maxDistance = 680;
+controls.minDistance = 2;
+controls.maxPolarAngle = Math.PI * 0.492;
+
+const hemiLight = new THREE.HemisphereLight(0xcbe7ff, 0x8c745c, 0.78);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xfff1d6, 1.56);
+sunLight.castShadow = true;
+const shadowRes = isMobile ? 1536 : 2048;
+sunLight.shadow.mapSize.set(shadowRes, shadowRes);
+sunLight.shadow.camera.near = 10;
+sunLight.shadow.camera.far = 900;
+sunLight.shadow.bias = -0.0004;
+sunLight.shadow.normalBias = 0.04;
+scene.add(sunLight);
+
+// Gradient Shader Sky Dome
+const skyUniforms = {
+  uTopColor: { value: TOD_PRESETS[0].skyTop.clone() },
+  uMidColor: { value: TOD_PRESETS[0].skyMid.clone() },
+  uHorizonColor: { value: TOD_PRESETS[0].horizon.clone() },
+  uSunDir: { value: new THREE.Vector3(0.55, 0.62, 0.56).normalize() },
+  uNightMix: { value: 0.0 },
+  uGoldenMix: { value: 0.0 },
+};
+
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: skyUniforms,
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vWorldDir = normalize(position);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uTopColor;
+    uniform vec3 uMidColor;
+    uniform vec3 uHorizonColor;
+    uniform vec3 uSunDir;
+    uniform float uNightMix;
+    uniform float uGoldenMix;
+    varying vec3 vWorldDir;
+
+    float hash(vec3 p) {
+      p = fract(p * 0.3183099 + 0.1);
+      p *= 17.0;
+      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+
+    void main() {
+      vec3 dir = normalize(vWorldDir);
+      float h = clamp(dir.y, 0.0, 1.0);
+      vec3 col = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.28, h));
+      col = mix(col, uTopColor, smoothstep(0.22, 0.85, h));
+
+      float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+      float halo = pow(sunDot, mix(12.0, 7.0, uGoldenMix)) * mix(0.26, 0.55, uGoldenMix) * (1.0 - uNightMix);
+      float disc = smoothstep(0.9982, 0.9994, sunDot) * 0.95 * (1.0 - uNightMix);
+      col += mix(vec3(1.0, 0.92, 0.74), vec3(1.0, 0.68, 0.36), uGoldenMix) * (halo + disc);
+
+      if (uNightMix > 0.05 && h > 0.06) {
+        vec3 starGrid = floor(dir * 220.0);
+        float s = hash(starGrid);
+        float star = smoothstep(0.994, 0.9995, s) * smoothstep(0.06, 0.34, h) * uNightMix;
+        col += vec3(0.88, 0.93, 1.0) * star * 1.15;
+      }
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+const skyDome = new THREE.Mesh(new THREE.SphereGeometry(2400, 32, 20), skyMat);
+scene.add(skyDome);
+
+// Clean Atmospheric Gradient Sky Dome Only — ZERO Floating Cloud Squares!
+
+// ---------------------------------------------------------------------------
+// Ocean with One-Time 1024x1024 Shoreline Depth Foam Pass (Zero Banding!)
+// ---------------------------------------------------------------------------
+let oceanMesh = null;
+let deepFloorMesh = null;
+let landMesh = null;
+let depthTarget = null;
+
+const oceanUniforms = {
+  uTime: sharedUniforms.uTime,
+  uSunDir: { value: skyUniforms.uSunDir.value.clone() },
+  uHorizonColor: { value: TOD_PRESETS[0].horizon.clone() },
+  uShallowColor: { value: new THREE.Color(0x22a6be) },
+  uDeepColor: { value: new THREE.Color(0x114d8c) },
+  uFogDensity: { value: 0.00092 },
+  uNightMix: sharedUniforms.uNightMix,
+  uGoldenMix: sharedUniforms.uGoldenMix,
+  uDepthTex: { value: null },
+  uDepthBounds: { value: new THREE.Vector4(-220, -220, 680, 680) }, // minX, minZ, spanX, spanZ
+  uBasinBounds: { value: new THREE.Vector4(0, 0, -1, -1) }, // x0, z0, x1, z1 (calm marina basin)
+  uBasinEllipse: { value: new THREE.Vector4(0, 0, 0, 0) }, // cx, cz, rx, rz (curved marina basin)
+  uSeaLevel: { value: 6.0 },
+};
+
+function renderShorelineDepthPass(worldGroup, cx, cz, span, seaLevel) {
+  if (depthTarget) depthTarget.dispose();
+  depthTarget = new THREE.WebGLRenderTarget(1024, 1024, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    depthBuffer: true,
+  });
+
+  const half = span * 0.5;
+  const ortho = new THREE.OrthographicCamera(-half, half, half, -half, 1, 320);
+  ortho.position.set(cx, 200, cz);
+  ortho.up.set(0, 0, -1);
+  ortho.lookAt(cx, 0, cz);
+
+  const depthMat = new THREE.ShaderMaterial({
+    uniforms: { uSeaLevel: { value: seaLevel } },
+    vertexShader: `
+      varying float vWY;
+      void main() {
+        vec4 wp = vec4(position, 1.0);
+        #ifdef USE_INSTANCING
+          wp = instanceMatrix * wp;
+        #endif
+        wp = modelMatrix * wp;
+        vWY = wp.y;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uSeaLevel;
+      varying float vWY;
+      void main() {
+        float h = clamp((vWY - (uSeaLevel - 10.0)) / 30.0, 0.0, 1.0);
+        gl_FragColor = vec4(h, 0.0, 0.0, 1.0);
+      }
+    `,
+  });
+
+  const prevBg = scene.background;
+  const prevFog = scene.fog;
+  const prevOverride = scene.overrideMaterial;
+  const visStates = [];
+  for (const ch of scene.children) {
+    visStates.push([ch, ch.visible]);
+    ch.visible = (ch === worldGroup);
+  }
+  scene.background = new THREE.Color(0x000000);
+  scene.fog = null;
+  scene.overrideMaterial = depthMat;
+
+  renderer.setRenderTarget(depthTarget);
+  renderer.clear();
+  renderer.render(scene, ortho);
+  renderer.setRenderTarget(null);
+
+  scene.overrideMaterial = prevOverride;
+  scene.background = prevBg;
+  scene.fog = prevFog;
+  for (const [ch, v] of visStates) ch.visible = v;
+  depthMat.dispose();
+
+  oceanUniforms.uDepthTex.value = depthTarget.texture;
+  oceanUniforms.uDepthBounds.value.set(cx - half, cz - half, span, span);
+  oceanUniforms.uSeaLevel.value = seaLevel;
+}
+
+function setupHorizon(mode, seaLevel, cx, cz) {
+  if (oceanMesh) { scene.remove(oceanMesh); oceanMesh.geometry.dispose(); oceanMesh.material.dispose(); oceanMesh = null; }
+  if (deepFloorMesh) { scene.remove(deepFloorMesh); deepFloorMesh.geometry.dispose(); deepFloorMesh.material.dispose(); deepFloorMesh = null; }
+  if (landMesh) { scene.remove(landMesh); landMesh.geometry.dispose(); landMesh.material.dispose(); landMesh = null; }
+
+  if (mode === "ocean") {
+    const floorGeo = new THREE.PlaneGeometry(7200, 7200);
+    floorGeo.rotateX(-Math.PI / 2);
+    const floorMat = new THREE.MeshBasicMaterial({ color: TOD_PRESETS[0].floorCol.clone() });
+    deepFloorMesh = new THREE.Mesh(floorGeo, floorMat);
+    deepFloorMesh.position.set(cx, -0.02, cz);
+    scene.add(deepFloorMesh);
+
+    const geo = new THREE.PlaneGeometry(7200, 7200, 1, 1);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: oceanUniforms,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uShallowColor;
+        uniform vec3 uDeepColor;
+        uniform float uFogDensity;
+        uniform float uNightMix;
+        uniform float uGoldenMix;
+        uniform sampler2D uDepthTex;
+        uniform vec4 uDepthBounds;
+        uniform vec4 uBasinBounds;
+        uniform vec4 uBasinEllipse;
+        uniform float uSeaLevel;
+        varying vec3 vWorldPos;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+
+        void main() {
+          vec2 p = vWorldPos.xz;
+          float distCam = length(cameraPosition - vWorldPos);
+
+          // Sample one-time 1024x1024 shoreline depth pass for water depth & foam
+          vec2 duv = vec2((p.x - uDepthBounds.x) / uDepthBounds.z, 1.0 - (p.y - uDepthBounds.y) / uDepthBounds.w);
+          float inBounds = step(0.005, duv.x) * step(duv.x, 0.995) * step(0.005, duv.y) * step(duv.y, 0.995);
+          float hEnc = texture2D(uDepthTex, clamp(duv, 0.0, 1.0)).r * inBounds;
+          float bedY = mix(uSeaLevel - 10.0, uSeaLevel + 20.0, hEnc);
+          float waterDepth = max(0.0, uSeaLevel - bedY);
+
+          // Calm protected harbor basin mask (graceful curved ellipse when provided, else box)
+          float inBasin = 0.0;
+          if (uBasinEllipse.z > 1.0 && uBasinEllipse.w > 1.0) {
+            vec2 eb = (p - uBasinEllipse.xy) / uBasinEllipse.zw;
+            inBasin = 1.0 - smoothstep(0.86, 1.04, length(eb));
+          } else {
+            inBasin = step(uBasinBounds.x, p.x) * step(p.x, uBasinBounds.z) * step(uBasinBounds.y, p.y) * step(p.y, uBasinBounds.w);
+          }
+
+          // Crossing smooth distance-attenuated wave swells (zero moire / horizontal banding!)
+          float rippleFade = (1.0 - smoothstep(45.0, 250.0, distCam)) * mix(1.0, 0.32, inBasin);
+          float n1 = vnoise(p * 0.13 + vec2(uTime * 0.34, uTime * 0.21));
+          float n2 = vnoise(p * 0.24 - vec2(uTime * 0.26, -uTime * 0.29));
+          float dx = (n1 - 0.5) * 0.085 + (n2 - 0.5) * 0.048;
+          float dz = (n2 - 0.5) * 0.085 - (n1 - 0.5) * 0.048;
+          vec3 N = normalize(vec3(dx * rippleFade, 1.0, dz * rippleFade));
+
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 L = normalize(uSunDir);
+          vec3 H = normalize(L + V);
+
+          // Shallow turquoise (vivid crystal-turquoise inside sheltered sandy marina basin) -> deep Mediterranean sapphire
+          float shallowMask = clamp((1.0 - smoothstep(0.0, 7.5, waterDepth)) * inBounds + inBasin * 0.68, 0.0, 1.0);
+          vec3 basinCol = vec3(0.14, 0.77, 0.84);
+          vec3 shallowTint = mix(uShallowColor, basinCol, inBasin * 0.78);
+          vec3 waterCol = mix(uDeepColor, shallowTint, shallowMask);
+          waterCol *= mix(1.0, 0.22, uNightMix);
+
+          // Fresnel sky reflection & golden sun glitter
+          float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.1);
+          vec3 reflCol = mix(uHorizonColor, vec3(0.46, 0.74, 0.96), 0.34 * (1.0 - uNightMix));
+          float spec = pow(max(dot(N, H), 0.0), mix(92.0, 56.0, uGoldenMix))
+                     * mix(0.95, 1.45, uGoldenMix) * mix(1.0, 0.22, uNightMix)
+                     * (0.22 + 0.78 * rippleFade);
+
+          vec3 col = mix(waterCol, reflCol, clamp(fresnel * 0.68, 0.0, 0.78));
+          col += mix(vec3(1.0, 0.94, 0.78), vec3(1.0, 0.74, 0.42), uGoldenMix) * spec;
+
+          // Animated crisp white shoreline foam wherever water meets cliffs, boulders, or jetties!
+          float foamBand = (1.0 - smoothstep(0.0, 2.8, waterDepth)) * inBounds;
+          float foamRipple = sin(waterDepth * 3.8 - uTime * 2.1 + n1 * 5.0);
+          float foamLine = smoothstep(0.25, 0.78, foamBand + foamRipple * 0.28 * foamBand) * (1.0 - smoothstep(140.0, 420.0, distCam));
+          vec3 foamCol = mix(vec3(0.96, 0.98, 1.0), vec3(0.48, 0.54, 0.66), uNightMix);
+          col = mix(col, foamCol, clamp(foamLine * 0.85, 0.0, 0.88));
+
+          float fogFactor = 1.0 - exp(-pow(distCam * uFogDensity, 2.0));
+          float alpha = mix(0.56, 0.98, clamp(fresnel * 1.15 + (1.0 - shallowMask) * 0.35 + foamLine * 0.5 + fogFactor * 0.75, 0.0, 1.0));
+          col = mix(col, uHorizonColor, clamp(fogFactor, 0.0, 1.0));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+    oceanMesh = new THREE.Mesh(geo, mat);
+    oceanMesh.position.set(cx, seaLevel + 0.85, cz);
+    oceanMesh.renderOrder = 2;
+    scene.add(oceanMesh);
+  } else if (mode === "land") {
+    const geo = new THREE.PlaneGeometry(7200, 7200);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x7e9460, roughness: 0.96, metalness: 0.0 });
+    landMesh = new THREE.Mesh(geo, mat);
+    landMesh.position.set(cx, -0.05, cz);
+    landMesh.receiveShadow = true;
+    scene.add(landMesh);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Procedural Minecraft World Expansion (Terrain + 350+ Houses + 1600+ Trees)
+// ---------------------------------------------------------------------------
+const worldGroup = new THREE.Group(); // Tier 1 + Tier 2 (included in shoreline depth pass)
+scene.add(worldGroup);
+
+const propsGroup = new THREE.Group(); // Tier 3 + Animated props + Lantern sprites
+scene.add(propsGroup);
+
+let animatedPropsList = [];
+let lanternPoints = null;
+let lanternUniforms = null;
+let emissiveMaterials = [];
+
+function buildTier2Terrain(exp, W, D) {
+  const [hx0, hx1, hz0, hz1] = exp.hero_bounds || [0, W - 1, 0, D - 1];
+  const unified = exp.unified_terrain ?? false;
+  const arch = exp.archetype || "coastal_headland";
+  const isPeninsula = arch === "peninsula";
+  const isTerraced = arch === "terraced_coastal_mountain";
+  const extent = exp.world_extent || (isTerraced ? 1040 : 760);
+  const tp = exp.terrain_params || {};
+  const cx = tp.cx ?? (hx0 + hx1) * 0.5;
+  const cz = tp.cz ?? (hz0 + hz1) * 0.5;
+  const sea = exp.sea_level ?? 6;
+  const baseZoneY = sea + (tp.cliff_height ?? (isPeninsula ? 12 : 18));
+  const peakZoneY = sea + (tp.peak_height ?? (isPeninsula ? 46 : 84));
+  const crestInland = (tp.crest_inland ?? 190) + (tp.back_plateau ?? 22) * 0.65;
+
+  const minX = Math.floor(cx - extent * 0.5);
+  const maxX = Math.floor(cx + extent * 0.5);
+  const minZ = Math.floor(cz - extent * (isPeninsula ? 0.42 : 0.48));
+  const maxZ = Math.floor(cz + extent * (isPeninsula ? 0.42 : 0.36));
+
+  const pos = [], norm = [], uv = [], col = [], idx = [];
+
+  function pushQuad(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, nx, ny, nz, uW, vH, r, g, b) {
+    const base = pos.length / 3;
+    pos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
+    norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    uv.push(0, 0, uW, 0, uW, vH, 0, vH);
+    col.push(r, g, b, r, g, b, r, g, b, r, g, b);
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+
+  // Shared elevation-zoned surface biome color (matches Python surface_material() bit-for-bit!)
+  // Deepened coastal rock/earth (#3e3023, #4a392a, #33271c, #2f251c) + rich dark herbal grass (#364923, #41552b, #2e3f1e)
+  // + exact loved warm beige upper streets (#d8cab0, #cfc0a4, #e0d3bc)
+  function colorForHeight(x, z, h, slopePerBlock, smoothBlend = false) {
+    if (h <= sea + 2) {
+      // Wet dark shoreline rock right at water level (#2f251c / #33271c)
+      return (!smoothBlend && ((x * 3 + z * 5) % 4 !== 0)) ? [47 / 255, 37 / 255, 28 / 255] : [51 / 255, 39 / 255, 28 / 255];
+    }
+
+    let isBackUndeveloped = false;
+    let hNorm = 0.25;
+    if (isPeninsula || isTerraced) {
+      hNorm = clamp((h - baseZoneY) / Math.max(1, peakZoneY - baseZoneY), 0, 1);
+      if (isPeninsula) {
+        const backWave = 16.0 * Math.sin(x * 0.022 + 0.5) + 9.0 * Math.cos(x * 0.048 - 0.8);
+        if (z < cz - (tp.rz ?? 170) * 0.45 + backWave) isBackUndeveloped = true;
+      }
+      if (isTerraced && terrainInlandDist(x, z, exp) > crestInland) isBackUndeveloped = true;
+    }
+
+    const patch = (
+      0.65 * Math.sin(x * 0.036 + z * 0.031)
+      + 0.45 * Math.cos(x * 0.027 - z * 0.044)
+      + (smoothBlend ? 0 : 0.25 * Math.sin(x * 0.082 - z * 0.071))
+    );
+
+    const hv = Math.abs(Math.floor(x * 13 + z * 7 + h * 5)) % 3;
+    const darkRock = hv === 0 ? [62 / 255, 48 / 255, 35 / 255] : (hv === 1 ? [74 / 255, 57 / 255, 42 / 255] : [51 / 255, 39 / 255, 28 / 255]);
+
+    if (slopePerBlock >= 1.15) return darkRock;
+    if (h <= sea + 13) {
+      if (slopePerBlock < 0.45 && patch > 0.55) return [46 / 255, 63 / 255, 30 / 255];
+      return hv === 2 ? [69 / 255, 52 / 255, 37 / 255] : darkRock;
+    }
+
+    if (!isBackUndeveloped && (isPeninsula || isTerraced)) {
+      // Zone 3 (Upper Terraces & Crest hNorm >= 0.65): exact loved warm sunlit beige limestone streets!
+      if (hNorm >= 0.65) {
+        if (smoothBlend) return [216 / 255, 202 / 255, 176 / 255];
+        return hv === 0 ? [216 / 255, 202 / 255, 176 / 255] : (hv === 1 ? [207 / 255, 192 / 255, 164 / 255] : [224 / 255, 211 / 255, 188 / 255]);
+      }
+      // Zone 2 (Mid Transition 0.48..0.65): warm beige paths organically emerging into dark herbal slopes
+      if (hNorm >= 0.48) {
+        const tMid = (hNorm - 0.48) / 0.17;
+        if (smoothBlend) {
+          return [
+            (54 + (216 - 54) * tMid) / 255,
+            (73 + (202 - 73) * tMid) / 255,
+            (35 + (176 - 35) * tMid) / 255,
+          ];
+        }
+        if ((patch * 0.38 + 0.5) < tMid) {
+          return hv === 0 ? [216 / 255, 202 / 255, 176 / 255] : [207 / 255, 192 / 255, 164 / 255];
+        }
+      }
+    }
+
+    // Zone 1 (Lower Slopes) & Connected Back Mainland Hills: rich dark herbal green + dark earthy brown
+    if (smoothBlend) {
+      const m = clamp(0.5 + 0.28 * Math.sin(x * 0.008 + z * 0.007) + 0.18 * Math.cos(x * 0.015 - z * 0.013), 0, 1);
+      // Match exact deepened olive-green & dark earthy-brown palette on back mainland (NEVER pale gray-green!)
+      return [
+        (46 + m * 20) / 255,
+        (61 + m * 21) / 255,
+        (30 + m * 12) / 255,
+      ];
+    }
+    if (slopePerBlock >= 0.55) return darkRock;
+    if (patch > 0.35) return [65 / 255, 85 / 255, 43 / 255];
+    if (patch > -0.35) return [54 / 255, 73 / 255, 35 / 255];
+    return [46 / 255, 63 / 255, 30 / 255];
+  }
+
+  function emitRing(rx0, rx1, rz0, rz1, step, skipX0, skipX1, skipZ0, skipZ1, isOuterBorder = false) {
+    const bedrockFloor = Math.max(-12, sea - 10);
+    for (let x = rx0; x < rx1; x += step) {
+      for (let z = rz0; z < rz1; z += step) {
+        if (skipX0 !== null && x >= skipX0 && x < skipX1 && z >= skipZ0 && z < skipZ1) continue;
+        const h = evalTerrainY(x, z, exp);
+        if (h <= 0) continue;
+        const hE = evalTerrainY(x + step, z, exp);
+        const hW = evalTerrainY(x - step, z, exp);
+        const hS = evalTerrainY(x, z + step, exp);
+        const hN = evalTerrainY(x, z - step, exp);
+        const slopePerBlock = Math.max(Math.abs(h - hE), Math.abs(h - hW), Math.abs(h - hS), Math.abs(h - hN)) / step;
+        const [r, g, b] = colorForHeight(x, z, h, slopePerBlock, false);
+        const yTop = h + 1;
+        // Top face (+Y)
+        pushQuad(x, yTop, z + step, x + step, yTop, z + step, x + step, yTop, z, x, yTop, z, 0, 1, 0, step, step, r, g, b);
+
+        // SOLID CLIFF & 1-2 BLOCK TERRACE RISER SKIRTS:
+        // Upper beige town uses warm stone risers; lower coastal slopes & cliffs use deepened dark umber rock (#453425 / #3a2b1f)!
+        const hNormStep = clamp((h - baseZoneY) / Math.max(1, peakZoneY - baseZoneY), 0, 1);
+        const backWaveStep = 16.0 * Math.sin(x * 0.022 + 0.5) + 9.0 * Math.cos(x * 0.048 - 0.8);
+        const useWarmRiser = (isPeninsula || isTerraced) && hNormStep >= 0.65 && !(isPeninsula && z < cz - (tp.rz ?? 170) * 0.45 + backWaveStep);
+        const sr = useWarmRiser ? (196 / 255 * 0.88) : (64 / 255 * 0.94);
+        const sg = useWarmRiser ? (182 / 255 * 0.88) : (48 / 255 * 0.94);
+        const sb = useWarmRiser ? (158 / 255 * 0.88) : (34 / 255 * 0.94);
+
+        const dropS = isOuterBorder && (z + step >= rz1) ? bedrockFloor : (hS < h ? Math.max(bedrockFloor, hS - 3) : null);
+        const dropN = isOuterBorder && (z <= rz0) ? bedrockFloor : (hN < h ? Math.max(bedrockFloor, hN - 3) : null);
+        const dropE = isOuterBorder && (x + step >= rx1) ? bedrockFloor : (hE < h ? Math.max(bedrockFloor, hE - 3) : null);
+        const dropW = isOuterBorder && (x <= rx0) ? bedrockFloor : (hW < h ? Math.max(bedrockFloor, hW - 3) : null);
+
+        if (dropS !== null && dropS < yTop) {
+          pushQuad(x, dropS, z + step, x + step, dropS, z + step, x + step, yTop, z + step, x, yTop, z + step, 0, 0, 1, step, yTop - dropS, sr, sg, sb);
+        }
+        if (dropN !== null && dropN < yTop) {
+          pushQuad(x + step, dropN, z, x, dropN, z, x, yTop, z, x + step, yTop, z, 0, 0, -1, step, yTop - dropN, sr * 0.9, sg * 0.9, sb * 0.9);
+        }
+        if (dropE !== null && dropE < yTop) {
+          pushQuad(x + step, dropE, z + step, x + step, dropE, z, x + step, yTop, z, x + step, yTop, z + step, 1, 0, 0, step, yTop - dropE, sr * 0.95, sg * 0.95, sb * 0.95);
+        }
+        if (dropW !== null && dropW < yTop) {
+          pushQuad(x, dropW, z, x, dropW, z + step, x, yTop, z + step, x, yTop, z, -1, 0, 0, step, yTop - dropW, sr * 0.86, sg * 0.86, sb * 0.86);
+        }
+      }
+    }
+  }
+
+  // ONE UNIFIED 100% BLOCKY MINECRAFT VOXEL TERRAIN PIPELINE (ZERO smooth/flat non-voxel ground anywhere!)
+  // Uses crisp 16x16 NearestFilter Minecraft textures + stepped block faces all the way to the horizon fog!
+  const c1x0 = hx0 - 8, c1x1 = hx1 + 9, c1z0 = hz0 - 8, c1z1 = hz1 + 9;
+  if (unified) {
+    emitRing(c1x0, c1x1, c1z0, c1z1, 1, null, null, null, null, false);
+  } else {
+    emitRing(c1x0, c1x1, c1z0, c1z1, 1, hx0, hx1 + 1, hz0, hz1 + 1, false);
+  }
+
+  // Mid voxel band (2x2 Minecraft blocks): surrounds flanks & closer widening triangular cape crisply
+  const flareSlope = tp.flare_slope ?? 1.0;
+  const rxPen = tp.rx ?? 205;
+  const c2x0 = Math.floor((isPeninsula ? (cx - (rxPen + 260 * flareSlope)) : (hx0 - 140)) / 2) * 2;
+  const c2x1 = Math.ceil((isPeninsula ? Math.max(hx1 + 60, cx + (rxPen + 260 * flareSlope)) : (hx1 + 140)) / 2) * 2;
+  const c2z0 = Math.floor((isPeninsula ? (cz - 260) : (hz0 - 130)) / 2) * 2;
+  const c2z1 = Math.ceil((isPeninsula ? Math.max(hz1 + 50, cz + (tp.rz ?? 162) * 1.25) : (hz1 + 110)) / 2) * 2;
+  emitRing(c2x0, c2x1, c2z0, c2z1, 2, c1x0 + 2, c1x1 - 2, c1z0 + 2, c1z1 - 2, false);
+
+  // Far voxel hills (4x4 blocky Minecraft columns with 2D greedy-merged top faces!) extending strictly back into horizon fog
+  function emitGreedyVoxelBand(rx0, rx1, rz0, rz1, step, skipX0, skipX1, skipZ0, skipZ1) {
+    const bedrockFloor = Math.max(-12, sea - 10);
+    const colsX = Math.max(0, Math.floor((rx1 - rx0) / step));
+    const rowsZ = Math.max(0, Math.floor((rz1 - rz0) / step));
+    if (colsX === 0 || rowsZ === 0) return;
+    const hGrid = new Int16Array(colsX * rowsZ);
+    const kGrid = new Int32Array(colsX * rowsZ);
+    const cTable = [];
+    const cMap = new Map();
+
+    for (let ix = 0; ix < colsX; ix++) {
+      const x = rx0 + ix * step;
+      for (let iz = 0; iz < rowsZ; iz++) {
+        const z = rz0 + iz * step;
+        const idxCell = ix * rowsZ + iz;
+        if (skipX0 !== null && x >= skipX0 && x < skipX1 && z >= skipZ0 && z < skipZ1) {
+          hGrid[idxCell] = -1;
+          continue;
+        }
+        const h = evalTerrainY(x, z, exp);
+        if (h <= 0) {
+          hGrid[idxCell] = 0;
+          continue;
+        }
+        hGrid[idxCell] = h;
+        const hE = evalTerrainY(x + step, z, exp);
+        const hW = evalTerrainY(x - step, z, exp);
+        const hS = evalTerrainY(x, z + step, exp);
+        const hN = evalTerrainY(x, z - step, exp);
+        const slope = Math.max(Math.abs(h - hE), Math.abs(h - hW), Math.abs(h - hS), Math.abs(h - hN)) / step;
+        const [r, g, b] = colorForHeight(x, z, h, slope, false);
+        const cKey = ((Math.round(r * 255) << 16) | (Math.round(g * 255) << 8) | Math.round(b * 255));
+        let ci = cMap.get(cKey);
+        if (ci === undefined) {
+          ci = cTable.length;
+          cTable.push([r, g, b]);
+          cMap.set(cKey, ci);
+        }
+        kGrid[idxCell] = (h << 10) | ci;
+
+        // Vertical stepped Minecraft cliff/terrace risers
+        const yTop = h + 1;
+        const sr = 64 / 255 * 0.94, sg = 48 / 255 * 0.94, sb = 34 / 255 * 0.94;
+        if (hS < h) {
+          const drop = Math.max(bedrockFloor, hS - 3);
+          pushQuad(x, drop, z + step, x + step, drop, z + step, x + step, yTop, z + step, x, yTop, z + step, 0, 0, 1, step, yTop - drop, sr, sg, sb);
+        }
+        if (hN < h) {
+          const drop = Math.max(bedrockFloor, hN - 3);
+          pushQuad(x + step, drop, z, x, drop, z, x, yTop, z, x + step, yTop, z, 0, 0, -1, step, yTop - drop, sr * 0.9, sg * 0.9, sb * 0.9);
+        }
+        if (hE < h) {
+          const drop = Math.max(bedrockFloor, hE - 3);
+          pushQuad(x + step, drop, z + step, x + step, drop, z, x + step, yTop, z, x + step, yTop, z + step, 1, 0, 0, step, yTop - drop, sr * 0.95, sg * 0.95, sb * 0.95);
+        }
+        if (hW < h) {
+          const drop = Math.max(bedrockFloor, hW - 3);
+          pushQuad(x, drop, z, x, drop, z + step, x, yTop, z + step, x, yTop, z, -1, 0, 0, step, yTop - drop, sr * 0.86, sg * 0.86, sb * 0.86);
+        }
+      }
+    }
+
+    // 2D Greedy Merge of top voxel faces (+Y) matching identical (height, color)!
+    const visited = new Uint8Array(colsX * rowsZ);
+    for (let ix = 0; ix < colsX; ix++) {
+      for (let iz = 0; iz < rowsZ; iz++) {
+        const idx0 = ix * rowsZ + iz;
+        if (visited[idx0] || hGrid[idx0] <= 0) continue;
+        const key = kGrid[idx0];
+        let wCells = 1;
+        while (ix + wCells < colsX && wCells < 32) {
+          const idxN = (ix + wCells) * rowsZ + iz;
+          if (visited[idxN] || hGrid[idxN] <= 0 || kGrid[idxN] !== key) break;
+          wCells++;
+        }
+        let dCells = 1;
+        while (iz + dCells < rowsZ && dCells < 32) {
+          let ok = true;
+          for (let dx = 0; dx < wCells; dx++) {
+            const idxN = (ix + dx) * rowsZ + (iz + dCells);
+            if (visited[idxN] || hGrid[idxN] <= 0 || kGrid[idxN] !== key) { ok = false; break; }
+          }
+          if (!ok) break;
+          dCells++;
+        }
+        for (let dx = 0; dx < wCells; dx++) {
+          for (let dz = 0; dz < dCells; dz++) visited[(ix + dx) * rowsZ + (iz + dz)] = 1;
+        }
+        const x = rx0 + ix * step;
+        const z = rz0 + iz * step;
+        const wBlk = wCells * step;
+        const dBlk = dCells * step;
+        const yTop = hGrid[idx0] + 1;
+        const [r, g, b] = cTable[key & 1023];
+        pushQuad(x, yTop, z + dBlk, x + wBlk, yTop, z + dBlk, x + wBlk, yTop, z, x, yTop, z, 0, 1, 0, wBlk, dBlk, r, g, b);
+      }
+    }
+  }
+
+  const c3x0 = Math.floor((isPeninsula ? (cx - (rxPen + 540 * flareSlope)) : minX) / 4) * 4;
+  const c3x1 = Math.ceil((isPeninsula ? Math.max(hx1 + 80, cx + (rxPen + 540 * flareSlope)) : maxX) / 4) * 4;
+  const c3z0 = Math.floor((isPeninsula ? (cz - 540) : minZ) / 4) * 4;
+  const c3z1 = Math.ceil((isPeninsula ? Math.max(hz1 + 80, cz + (tp.rz ?? 162) * 1.30) : maxZ) / 4) * 4;
+  emitGreedyVoxelBand(c3x0, c3x1, c3z0, c3z1, 4, c2x0 + 4, c2x1 - 4, c2z0 + 4, c2z1 - 4);
+
+  // Far-back widening triangular cape voxel band (8x8 greedy-meshed Minecraft blocks fading cleanly into fog!)
+  if (isPeninsula) {
+    const c4x0 = Math.floor((cx - (rxPen + 1080 * flareSlope)) / 8) * 8;
+    const c4x1 = Math.ceil((cx + (rxPen + 1080 * flareSlope)) / 8) * 8;
+    const c4z0 = Math.floor((cz - 1080) / 8) * 8;
+    const c4z1 = c3z0 + 8;
+    emitGreedyVoxelBand(c4x0, c4x1, c4z0, c4z1, 8, c3x0 + 8, c3x1 - 8, c3z0 + 8, c3z1 - 8);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  geo.setIndex(idx);
+  geo.computeBoundingSphere();
+
+  const tex = makePixelTexture("terrain_atlas", [255, 255, 255], "cube");
+  const mat = new THREE.MeshStandardMaterial({ map: tex, vertexColors: true, roughness: 0.90, metalness: 0.02, side: THREE.FrontSide });
+  injectWorldShaders(mat, { cloudShadow: true });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  mesh.castShadow = true;
+  worldGroup.add(mesh);
+
+  // --- OPAQUE SUB-TERRAIN BEDROCK BACKING (Zero sky bleed under cliffs!) ---
+  const bedMat = new THREE.MeshBasicMaterial({ color: 0x2b2118, side: THREE.DoubleSide });
+  if (isPeninsula) {
+    // Trapezoidal bedrock backing matching the widening triangular cape without poking into coastal water
+    const backLen = 1080;
+    const fHalf = rxPen * 0.72;
+    const bHalf = (rxPen + backLen * flareSlope) * 0.80;
+    const zFront = cz + (tp.rz ?? 162) * 0.55;
+    const zBack = cz - backLen;
+    const bedGeo = new THREE.BufferGeometry();
+    bedGeo.setAttribute("position", new THREE.Float32BufferAttribute([
+      cx - fHalf, sea - 10, zFront,
+      cx + fHalf, sea - 10, zFront,
+      cx + bHalf, sea - 10, zBack,
+      cx - bHalf, sea - 10, zBack,
+    ], 3));
+    bedGeo.setIndex([0, 1, 2, 0, 2, 3]);
+    worldGroup.add(new THREE.Mesh(bedGeo, bedMat));
+  } else {
+    const bedW = (c3x1 - c3x0) + 120;
+    const bedD = Math.max(120, ((tp.coast_z ?? 170) - 24) - (c3z0 - 120));
+    const bedGeo = new THREE.PlaneGeometry(bedW, bedD);
+    bedGeo.rotateX(-Math.PI / 2);
+    const bedMesh = new THREE.Mesh(bedGeo, bedMat);
+    bedMesh.position.set((c3x0 + c3x1) * 0.5, sea - 10, (c3z0 - 120) + bedD * 0.5);
+    worldGroup.add(bedMesh);
+  }
+
+  return idx.length / 3;
+}
+
+function buildTier2CityAndFoliage(exp, W, D) {
+  const [hx0, hx1, hz0, hz1] = exp.hero_bounds || [0, W - 1, 0, D - 1];
+  const sea = exp.sea_level ?? 6;
+  const tp = exp.terrain_params || {};
+  const cp = exp.city_palette || {};
+  const fp = exp.foliage_palette || {};
+  const clearance = exp.clearance_zones || [];
+  const footprints = exp.footprint_masks || [];
+  const useFootprints = footprints.length > 0 || (exp.unified_terrain ?? false);
+  const rand = seededRand(exp.seed || 7772026);
+
+  const extent = exp.world_extent || 760;
+  const arch = exp.archetype || "coastal_headland";
+  const isPeninsula = arch === "peninsula";
+  const isTerraced = arch === "terraced_coastal_mountain";
+  const cx = tp.cx ?? (hx0 + hx1) * 0.5;
+  const cz = tp.cz ?? (hz0 + hz1) * 0.5;
+  const baseZoneY = sea + (tp.cliff_height ?? (isPeninsula ? 12 : 18));
+  const peakZoneY = sea + (tp.peak_height ?? (isPeninsula ? 46 : 84));
+  const crestInland = (tp.crest_inland ?? 190) + (tp.back_plateau ?? 22) * 0.55;
+
+  // Occupancy hash (2x2 block cells) to keep procedural houses & trees crisp and non-overlapping
+  const occupied = new Set();
+  const markOcc = (x0, z0, x1, z1) => {
+    for (let x = Math.floor(x0 / 2); x <= Math.floor(x1 / 2); x++) {
+      for (let z = Math.floor(z0 / 2); z <= Math.floor(z1 / 2); z++) {
+        occupied.add((x + 2048) * 4096 + (z + 2048));
+      }
+    }
+  };
+  const isOcc = (x0, z0, x1, z1) => {
+    for (let x = Math.floor(x0 / 2); x <= Math.floor(x1 / 2); x++) {
+      for (let z = Math.floor(z0 / 2); z <= Math.floor(z1 / 2); z++) {
+        if (occupied.has((x + 2048) * 4096 + (z + 2048))) return true;
+      }
+    }
+    return false;
+  };
+
+  // ORGANIC FOOTPRINT EXCLUSION: checks ONLY individual hero structure footprints (zero square moat!)
+  const inExcluded = (x, z, pad = 2) => {
+    if (!useFootprints) {
+      if (x >= hx0 - pad && x <= hx1 + pad && z >= hz0 - pad && z <= hz1 + pad) return true;
+    }
+    for (let i = 0; i < footprints.length; i++) {
+      const m = footprints[i];
+      if (m[0] === "c") {
+        if (Math.hypot(x - m[1], z - m[2]) <= m[3] + pad) return true;
+      } else {
+        if (x >= m[0] - pad && x <= m[2] + pad && z >= m[1] - pad && z <= m[3] + pad) return true;
+      }
+    }
+    for (let i = 0; i < clearance.length; i++) {
+      const [ax0, az0, ax1, az1] = clearance[i];
+      if (x >= ax0 && x <= ax1 && z >= az0 && z <= az1) return true;
+    }
+    return false;
+  };
+
+  // --- 1. Elevation-Zoned Procedural Minecraft Houses (350-720+ across full peninsula or coastal span!) ---
+  const targetHouses = cp.target_count ?? (isPeninsula ? 440 : (isTerraced ? 660 : 380));
+  const spreadX = cp.spread_x ?? (isPeninsula ? (tp.rx ?? 285) * 0.94 : (isTerraced ? extent * 0.48 : Math.min(270, extent * 0.36)));
+  const spreadZPen = cp.spread_z ?? (tp.rz ?? 205) * 0.94;
+  const minW = cp.min_w ?? 7, maxW = cp.max_w ?? 14;
+  const minD = cp.min_d ?? 7, maxD = cp.max_d ?? 12;
+  const minH = cp.min_h ?? 5, maxH = cp.max_h ?? 13;
+  const maxSlope = cp.max_slope ?? 7;
+  const minAlt = sea + (cp.min_above_sea ?? 8);
+
+  const wallMats = [], wallCols = [];
+  const pentMats = [], pentCols = [];
+  const trimMats = [], trimCols = [];
+  const winMats = [];
+  const domeMats = [];
+
+  const wallTintOpts = cp.wall_colors || [[242, 238, 230], [234, 227, 215], [236, 239, 242]];
+  const accentRgb = cp.accent_color || [26, 94, 178];
+  const windowRgb = cp.window_color || [28, 100, 184];
+  const roofStyle = cp.roof_style || "flat_parapet";
+  const allowRareDomes = cp.allow_rare_domes ?? false;
+
+  const dummy = new THREE.Object3D();
+  const tmpCol = new THREE.Color();
+  const houseSpots = [];
+
+  let attempts = 0;
+  const maxAttempts = targetHouses * 40;
+  while (houseSpots.length < targetHouses && attempts < maxAttempts) {
+    attempts++;
+    let x, z;
+    if (isPeninsula) {
+      // Sample across the 360-degree rounded peninsula (bias 66% toward dense beige upper crest, 34% toward lower herbal capes)
+      const pickUpper = rand() < 0.66;
+      const radScale = pickUpper ? 0.64 : 0.96;
+      const a = rand() * Math.PI * 2.0;
+      const rr = Math.sqrt(rand()) * radScale;
+      x = Math.floor(cx + Math.cos(a) * spreadX * rr);
+      z = Math.floor(cz + Math.sin(a) * spreadZPen * rr);
+    } else if (isTerraced) {
+      x = Math.floor(cx + (rand() - 0.5) * 2.0 * spreadX);
+      const coastZHere = terrainCoastZ(x, exp);
+      const pickUpper = rand() < 0.68;
+      const inlandSample = pickUpper
+        ? (crestInland * (0.56 + rand() * 0.42))
+        : ((tp.cliff_width ?? 22) + 4 + rand() * (crestInland * 0.54));
+      z = Math.floor(coastZHere - inlandSample);
+    } else {
+      const spreadZ = cp.spread_z ?? Math.min(240, extent * 0.34);
+      const isDenseZone = rand() < 0.62;
+      x = Math.floor(cx + (rand() - 0.5) * 2.0 * (isDenseZone ? spreadX * 0.58 : spreadX));
+      z = Math.floor(cz + (rand() - 0.5) * 2.0 * (isDenseZone ? spreadZ * 0.58 : spreadZ) - (arch === "coastal_headland" ? 32 : 0));
+    }
+
+    if (isTerraced && terrainInlandDist(x, z, exp) > crestInland - 4) continue;
+    if (isPeninsula && z < cz - (tp.rz ?? 170) * 0.45) continue;
+
+    const y00 = evalTerrainY(x, z, exp);
+    if (y00 < minAlt) continue;
+    const hNorm = (isPeninsula || isTerraced) ? clamp((y00 - baseZoneY) / Math.max(1, peakZoneY - baseZoneY), 0, 1) : 0.65;
+
+    // Elevation-driven spacing & density: Bottom = widely spaced garden villas -> Top = tightly packed urban houses!
+    let gapPad, bw, bd;
+    if (isPeninsula || isTerraced) {
+      if (hNorm >= 0.65) {
+        gapPad = 0;
+        bw = minW + Math.floor(rand() * (maxW - minW));
+        bd = minD + Math.floor(rand() * (maxD - minD));
+      } else if (hNorm >= 0.48) {
+        gapPad = 3;
+        bw = minW + 1 + Math.floor(rand() * (maxW - minW));
+        bd = minD + Math.floor(rand() * (maxD - minD));
+      } else {
+        if (rand() > 0.40) continue;
+        gapPad = 7;
+        bw = minW + 2 + Math.floor(rand() * (maxW - minW));
+        bd = minD + 1 + Math.floor(rand() * (maxD - minD));
+      }
+    } else {
+      gapPad = 1;
+      bw = minW + Math.floor(rand() * (maxW - minW + 1));
+      bd = minD + Math.floor(rand() * (maxD - minD + 1));
+    }
+
+    if (
+      inExcluded(x, z, 1) || inExcluded(x + bw, z + bd, 1)
+      || inExcluded(x + bw, z, 1) || inExcluded(x, z + bd, 1)
+      || inExcluded(x + bw * 0.5, z + bd * 0.5, 1)
+    ) continue;
+
+    const y10 = evalTerrainY(x + bw, z, exp);
+    const y01 = evalTerrainY(x, z + bd, exp);
+    const y11 = evalTerrainY(x + bw, z + bd, exp);
+    const minY = Math.min(y00, y10, y01, y11);
+    const maxY = Math.max(y00, y10, y01, y11);
+    if (minY < minAlt || (maxY - minY) > maxSlope) continue;
+    if (isOcc(x - gapPad, z - gapPad, x + bw + gapPad, z + bd + gapPad)) continue;
+
+    markOcc(x, z, x + bw, z + bd);
+    const baseY = Math.floor((minY + maxY) * 0.5);
+    const bh = (hNorm >= 0.68 ? minH + 2 : minH) + Math.floor(rand() * (maxH - minH + 1));
+    // DEEP GROUNDED FOUNDATION (at least 16 blocks below minY): ZERO floating houses ever!
+    const foundDepth = Math.max(16, (baseY - minY) + 14);
+    const totalH = bh + foundDepth;
+    const roofY = baseY + bh;
+    houseSpots.push([x, z, bw, bd, baseY, roofY]);
+
+    const tint = wallTintOpts[Math.floor(rand() * wallTintOpts.length)];
+    tmpCol.setRGB(tint[0] / 255, tint[1] / 255, tint[2] / 255);
+
+    dummy.position.set(x + bw * 0.5, baseY + bh - totalH * 0.5, z + bd * 0.5);
+    dummy.scale.set(bw, totalH, bd);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    wallMats.push(dummy.matrix.clone());
+    wallCols.push(tmpCol.clone());
+
+    if (rand() < 0.58 && bw >= 8 && bd >= 8) {
+      const pw = Math.max(4, Math.floor(bw * (0.45 + rand() * 0.28)));
+      const pd = Math.max(4, Math.floor(bd * (0.45 + rand() * 0.28)));
+      const ph = 3 + Math.floor(rand() * 3);
+      const px = x + (rand() < 0.5 ? 0 : bw - pw);
+      const pz = z + (rand() < 0.5 ? 0 : bd - pd);
+      dummy.position.set(px + pw * 0.5, roofY + ph * 0.5, pz + pd * 0.5);
+      dummy.scale.set(pw, ph, pd);
+      dummy.updateMatrix();
+      pentMats.push(dummy.matrix.clone());
+      pentCols.push(tmpCol.clone());
+    }
+
+    if (roofStyle === "pitched") {
+      dummy.position.set(x + bw * 0.5, roofY + 1.1, z + bd * 0.5);
+      dummy.scale.set(bw + 0.6, 2.2, bd + 0.6);
+      dummy.updateMatrix();
+      trimMats.push(dummy.matrix.clone());
+      trimCols.push(new THREE.Color(accentRgb[0] / 255, accentRgb[1] / 255, accentRgb[2] / 255));
+    } else {
+      dummy.position.set(x + bw * 0.5, roofY + 0.35, z + bd + 0.08);
+      dummy.scale.set(bw + 0.1, 0.7, 0.28);
+      dummy.updateMatrix();
+      trimMats.push(dummy.matrix.clone());
+      trimCols.push(new THREE.Color(accentRgb[0] / 255, accentRgb[1] / 255, accentRgb[2] / 255));
+
+      if (rand() < 0.55) {
+        dummy.position.set(x + bw * 0.5, roofY + 0.35, z - 0.08);
+        dummy.scale.set(bw + 0.1, 0.7, 0.28);
+        dummy.updateMatrix();
+        trimMats.push(dummy.matrix.clone());
+        trimCols.push(new THREE.Color(accentRgb[0] / 255, accentRgb[1] / 255, accentRgb[2] / 255));
+      }
+    }
+
+    const rows = bh >= 9 ? 2 : 1;
+    for (let r = 0; r < rows; r++) {
+      const wy = roofY - 2.2 - r * 4.2;
+      if (wy < maxY + 1.2) continue;
+      const cols = bw >= 11 ? 3 : 2;
+      for (let c = 0; c < cols; c++) {
+        const wx = x + ((c + 1) / (cols + 1)) * bw;
+        dummy.position.set(wx, wy, z + bd + 0.06);
+        dummy.scale.set(1.5, 2.0, 0.18);
+        dummy.updateMatrix();
+        winMats.push(dummy.matrix.clone());
+      }
+      dummy.position.set(x + bw + 0.06, wy, z + bd * 0.5);
+      dummy.scale.set(0.18, 2.0, 1.5);
+      dummy.updateMatrix();
+      winMats.push(dummy.matrix.clone());
+      dummy.position.set(x - 0.06, wy, z + bd * 0.5);
+      dummy.scale.set(0.18, 2.0, 1.5);
+      dummy.updateMatrix();
+      winMats.push(dummy.matrix.clone());
+    }
+
+    if (allowRareDomes && rand() < 0.025 && bw >= 10 && bd >= 10) {
+      dummy.position.set(x + bw * 0.5, roofY + 1.2, z + bd * 0.5);
+      dummy.scale.set(4.2, 2.6, 4.2);
+      dummy.updateMatrix();
+      domeMats.push(dummy.matrix.clone());
+    }
+  }
+
+  function addInstanced(geo, mat, matrices, colors = null, castShadow = true) {
+    if (matrices.length === 0) return;
+    const im = new THREE.InstancedMesh(geo, mat, matrices.length);
+    for (let i = 0; i < matrices.length; i++) {
+      im.setMatrixAt(i, matrices[i]);
+      if (colors) im.setColorAt(i, colors[i]);
+    }
+    im.instanceMatrix.needsUpdate = true;
+    if (colors && im.instanceColor) im.instanceColor.needsUpdate = true;
+    im.castShadow = castShadow;
+    im.receiveShadow = true;
+    worldGroup.add(im);
+  }
+
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const wallTex = makePixelTexture(cp.wall_block || "lime_plaster", [244, 242, 238], "cube");
+  const wallMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.90, metalness: 0.02 });
+  injectWorldShaders(wallMat, { cloudShadow: true });
+  addInstanced(boxGeo, wallMat, wallMats, wallCols, true);
+  addInstanced(boxGeo, wallMat, pentMats, pentCols, true);
+
+  const trimTex = makePixelTexture(cp.accent_block || "cobalt_blue", [255, 255, 255], "cube");
+  const trimMat = new THREE.MeshStandardMaterial({ map: trimTex, roughness: 0.85, metalness: 0.04 });
+  injectWorldShaders(trimMat, { cloudShadow: true });
+  addInstanced(boxGeo, trimMat, trimMats, trimCols, false);
+
+  const winTex = makePixelTexture("t2_window", windowRgb, "cube");
+  const winMat = new THREE.MeshStandardMaterial({ map: winTex, roughness: 0.72, metalness: 0.05 });
+  injectWorldShaders(winMat, { cloudShadow: false, nightWindows: true });
+  addInstanced(boxGeo, winMat, winMats, null, false);
+
+  if (domeMats.length > 0) {
+    const domeGeo = new THREE.SphereGeometry(0.5, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.55);
+    addInstanced(domeGeo, wallMat, domeMats, null, true);
+  }
+
+  // --- 2. 100% STATIC FIXED Minecraft Trees & Shrubs (2,000+ instances, ZERO wind movement!) ---
+  const targetTrees = fp.target_count ?? (isPeninsula ? 2100 : (isTerraced ? 2300 : 1650));
+  const speciesList = fp.species || [
+    { type: "olive", weight: 0.35, color: [68, 92, 46] },
+    { type: "cypress", weight: 0.34, color: [34, 62, 36] },
+    { type: "palm", weight: 0.13, color: [60, 102, 42] },
+    { type: "bougainvillea", weight: 0.18, color: [204, 38, 122] },
+  ];
+
+  const trunkMats = [];
+  const foliageBuckets = new Map();
+  for (const sp of speciesList) foliageBuckets.set(sp.type, { color: sp.color, mats: [], cols: [] });
+
+  let treeCount = 0;
+  let tAttempts = 0;
+  while (treeCount < targetTrees && tAttempts < targetTrees * 12) {
+    tAttempts++;
+    let tx, tz;
+    if (isPeninsula) {
+      // Sample 52% on the peninsula headland & village slopes, 48% across the widening triangular back voxel hills!
+      const inBackHills = rand() < 0.48;
+      if (inBackHills) {
+        tz = Math.floor(cz - (tp.rz ?? 162) * 0.35 - rand() * 680);
+        const halfWHere = (tp.rx ?? 205) + Math.max(0, cz - tz) * (tp.flare_slope ?? 1.0);
+        tx = Math.floor(cx + (rand() - 0.5) * 2.0 * halfWHere * 0.96);
+      } else {
+        tx = Math.floor(cx + (rand() - 0.5) * 2.0 * (tp.rx ?? 205) * 1.02);
+        tz = Math.floor(cz + (rand() - 0.5) * 2.0 * (tp.rz ?? 162) * 1.02);
+      }
+    } else {
+      tx = Math.floor(cx + (rand() - 0.5) * extent * 0.96);
+      tz = Math.floor(cz + (rand() - 0.5) * extent * 0.80);
+    }
+    if (inExcluded(tx, tz, 1)) continue;
+    const ty = evalTerrainY(tx, tz, exp);
+    if (ty < sea + 6) continue;
+    if (isOcc(tx, tz, tx + 1, tz + 1)) continue;
+
+    // Elevation zoning for trees: lush on dark herbal lower capes, sparse in dense beige upper streets!
+    if (isPeninsula || isTerraced) {
+      const hNormT = clamp((ty - baseZoneY) / Math.max(1, peakZoneY - baseZoneY), 0, 1);
+      const isBack = isTerraced && terrainInlandDist(tx, tz, exp) > crestInland;
+      if (!isBack && hNormT >= 0.65 && rand() > 0.12) continue;
+      if (!isBack && hNormT >= 0.48 && hNormT < 0.65 && rand() > 0.48) continue;
+    }
+
+    let pick = rand(), acc = 0, chosen = speciesList[0];
+    for (const sp of speciesList) {
+      acc += sp.weight;
+      if (pick <= acc) { chosen = sp; break; }
+    }
+
+    const bucket = foliageBuckets.get(chosen.type);
+    const shade = 0.88 + rand() * 0.22;
+    const c = new THREE.Color(
+      clamp((chosen.color[0] / 255) * shade, 0, 1),
+      clamp((chosen.color[1] / 255) * shade, 0, 1),
+      clamp((chosen.color[2] / 255) * shade, 0, 1)
+    );
+
+    if (chosen.type === "cypress") {
+      const h = 7 + rand() * 6;
+      dummy.position.set(tx + 0.5, ty + 1.5, tz + 0.5);
+      dummy.scale.set(0.85, 3.0, 0.85);
+      dummy.updateMatrix();
+      trunkMats.push(dummy.matrix.clone());
+
+      dummy.position.set(tx + 0.5, ty + 2.5 + h * 0.35, tz + 0.5);
+      dummy.scale.set(2.4, h * 0.65, 2.4);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+
+      dummy.position.set(tx + 0.5, ty + 2.5 + h * 0.82, tz + 0.5);
+      dummy.scale.set(1.3, h * 0.38, 1.3);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+    } else if (chosen.type === "palm") {
+      const h = 6 + rand() * 4;
+      dummy.position.set(tx + 0.5, ty + 1 + h * 0.5, tz + 0.5);
+      dummy.scale.set(0.8, h, 0.8);
+      dummy.updateMatrix();
+      trunkMats.push(dummy.matrix.clone());
+
+      dummy.position.set(tx + 0.5, ty + 1 + h + 0.5, tz + 0.5);
+      dummy.scale.set(5.4, 1.3, 1.8);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+
+      dummy.position.set(tx + 0.5, ty + 1 + h + 0.5, tz + 0.5);
+      dummy.scale.set(1.8, 1.3, 5.4);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+    } else if (chosen.type === "bougainvillea") {
+      const s = 2.0 + rand() * 2.2;
+      dummy.position.set(tx + 0.5, ty + 0.5 + s * 0.45, tz + 0.5);
+      dummy.scale.set(s * 1.15, s * 0.85, s * 1.15);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+    } else {
+      const th = 3 + rand() * 2.5;
+      const cw = 3.2 + rand() * 2.6;
+      dummy.position.set(tx + 0.5, ty + 0.5 + th * 0.5, tz + 0.5);
+      dummy.scale.set(0.9, th, 0.9);
+      dummy.updateMatrix();
+      trunkMats.push(dummy.matrix.clone());
+
+      dummy.position.set(tx + 0.5, ty + 0.5 + th + cw * 0.35, tz + 0.5);
+      dummy.scale.set(cw, cw * 0.72, cw);
+      dummy.updateMatrix();
+      bucket.mats.push(dummy.matrix.clone()); bucket.cols.push(c);
+    }
+    treeCount++;
+  }
+
+  const trunkTex = makePixelTexture("bark_dark", [74, 54, 36], "cube");
+  const trunkMat = new THREE.MeshStandardMaterial({ map: trunkTex, roughness: 0.95 });
+  addInstanced(boxGeo, trunkMat, trunkMats, null, false);
+
+  foliageBuckets.forEach(({ color, mats, cols }, spType) => {
+    if (mats.length === 0) return;
+    const fTex = makePixelTexture(spType === "bougainvillea" ? "bougainvillea" : `${spType}_leaves`, [255, 255, 255], "cube");
+    const fMat = new THREE.MeshStandardMaterial({
+      map: fTex, alphaTest: 0.32, transparent: true, roughness: 0.92, side: THREE.DoubleSide,
+    });
+    // 100% STATIC FIXED TREES: cloudShadow only, zero foliage motion!
+    injectWorldShaders(fMat, { cloudShadow: true });
+    addInstanced(boxGeo, fMat, mats, cols, false);
+  });
+
+  return { tier2Houses: houseSpots.length, tier2Trees: treeCount };
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3: Distant Low-Poly Mountain Range / Opposite Coastline
+// ---------------------------------------------------------------------------
+function buildTier3Horizon(distCfg, cx, cz, seaLevel) {
+  if (!distCfg) return;
+  const zDist = distCfg.z_dist ?? 1050;
+  const xSpan = distCfg.x_span ?? 2800;
+  const baseY = (distCfg.base_y ?? seaLevel) - 2;
+  const peaks = distCfg.peaks || [[-450, 88, 360], [120, 128, 320], [340, 112, 280], [820, 74, 400]];
+  const colHex = distCfg.color || 0x7a96b8;
+
+  const segX = 72;
+  const segZ = 8;
+  const depthZ = distCfg.depth_z ?? 260;
+  const geo = new THREE.PlaneGeometry(xSpan, depthZ, segX, segZ);
+  geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+
+  for (let i = 0; i < pos.count; i++) {
+    const lx = pos.getX(i);
+    const lz = pos.getZ(i);
+    const zNorm = 1.0 - Math.abs(lz) / (depthZ * 0.5);
+    const edgeFade = smoothstep(0.0, 0.25, 1.0 - Math.abs(lx) / (xSpan * 0.5));
+    let h = 0;
+    for (const [px, ph, pw] of peaks) {
+      const d = (lx - px) / pw;
+      h = Math.max(h, ph * Math.exp(-d * d));
+    }
+    const ridgeNoise = 8.0 * Math.sin(lx * 0.015) + 4.5 * Math.cos(lx * 0.042 + lz * 0.02);
+    const y = Math.max(0, (h + ridgeNoise) * Math.pow(Math.max(0, zNorm), 0.7) * edgeFade);
+    pos.setY(i, y);
+  }
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshLambertMaterial({ color: colHex, flatShading: true });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(cx, baseY, cz + zDist);
+  propsGroup.add(mesh);
+}
+
+// ---------------------------------------------------------------------------
+// Animated Props (Bobbing Boats, Cruising Harbor Launch + Wake) & Lantern Points
+// ---------------------------------------------------------------------------
+function makeBoatMesh(trimHex = 0x1a5eb2, scale = 1.0) {
+  const g = new THREE.Group();
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf4f2ec, roughness: 0.85 });
+  const woodMat = new THREE.MeshStandardMaterial({ color: 0x9c7648, roughness: 0.90 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: trimHex, roughness: 0.82 });
+
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(7.2, 1.3, 2.8), whiteMat);
+  hull.position.set(0, 0.1, 0);
+  g.add(hull);
+
+  const bow = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.2, 1.5), woodMat);
+  bow.position.set(4.1, 0.25, 0);
+  g.add(bow);
+
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.35, 2.5), woodMat);
+  deck.position.set(0, 0.82, 0);
+  g.add(deck);
+
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.38, 2.95), trimMat);
+  stripe.position.set(0, 0.65, 0);
+  g.add(stripe);
+
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.1, 1.5), whiteMat);
+  cabin.position.set(-1.3, 1.45, 0);
+  g.add(cabin);
+
+  const mast = new THREE.Mesh(new THREE.BoxGeometry(0.24, 9.2, 0.24), woodMat);
+  mast.position.set(0.4, 5.4, 0);
+  g.add(mast);
+
+  // Crisp blocky stepped Minecraft sail
+  for (let i = 0; i < 6; i++) {
+    const sw = Math.max(0.9, 3.6 - i * 0.45);
+    const sail = new THREE.Mesh(new THREE.BoxGeometry(sw, 1.15, 0.22), whiteMat);
+    sail.position.set(0.6 + sw * 0.5, 2.4 + i * 1.15, 0);
+    g.add(sail);
+  }
+
+  g.scale.setScalar(scale);
+  return g;
+}
+
+// ---------------------------------------------------------------------------
+// Instanced Marina Fleet (90-120+ Varied 4-Archetype Minecraft Ships in ~8 Draw Calls!)
+// Archetypes: 0=Sailing Yacht, 1=Luxury Motor Cruiser, 2=Cabin Boat, 3=Fishing Boat
+// ---------------------------------------------------------------------------
+let marinaFleet = null;
+
+function buildMarinaFleet(harborSpec, seaLevel) {
+  marinaFleet = null;
+  if (!harborSpec || !Array.isArray(harborSpec.moored_boats) || harborSpec.moored_boats.length === 0) return 0;
+  const boats = harborSpec.moored_boats;
+  const n = boats.length;
+  const sailBoats = boats.filter((b) => (b.arch === 0) || (b.arch === undefined && b.sail));
+  const cruiserBoats = boats.filter((b) => b.arch === 1);
+  const canopyBoats = boats.filter((b) => b.arch === 2);
+
+  const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.80 });
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0xa67c4e, roughness: 0.88 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.78 });
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0xf6f4ee, roughness: 0.82 });
+  const glassMat = new THREE.MeshStandardMaterial({ color: 0x1a2a3e, roughness: 0.25, metalness: 0.35 });
+  const mastMat = new THREE.MeshStandardMaterial({ color: 0xe2dfd8, roughness: 0.65, metalness: 0.28 });
+
+  const hullInst = new THREE.InstancedMesh(boxGeo, hullMat, n);
+  const bowInst = new THREE.InstancedMesh(boxGeo, hullMat, n);
+  const deckInst = new THREE.InstancedMesh(boxGeo, deckMat, n);
+  const trimInst = new THREE.InstancedMesh(boxGeo, trimMat, n);
+  const cabinInst = new THREE.InstancedMesh(boxGeo, cabinMat, n);
+  const glassInst = cruiserBoats.length > 0 ? new THREE.InstancedMesh(boxGeo, glassMat, cruiserBoats.length) : null;
+  const upperInst = (cruiserBoats.length + canopyBoats.length) > 0 ? new THREE.InstancedMesh(boxGeo, trimMat, cruiserBoats.length + canopyBoats.length) : null;
+  const mastInst = sailBoats.length > 0 ? new THREE.InstancedMesh(boxGeo, mastMat, sailBoats.length) : null;
+  const spreadInst = sailBoats.length > 0 ? new THREE.InstancedMesh(boxGeo, mastMat, sailBoats.length * 2) : null;
+
+  const col = new THREE.Color();
+  let ui = 0;
+  for (let i = 0; i < n; i++) {
+    col.setHex(boats[i].hull || 0xf4f2ec);
+    hullInst.setColorAt(i, col);
+    bowInst.setColorAt(i, col);
+    col.setHex(boats[i].trim || 0x1a5eb2);
+    trimInst.setColorAt(i, col);
+    if (upperInst && (boats[i].arch === 1 || boats[i].arch === 2)) {
+      col.setHex(boats[i].arch === 1 ? 0xf6f4ee : (boats[i].trim || 0x1a5eb2));
+      upperInst.setColorAt(ui++, col);
+    }
+  }
+  if (hullInst.instanceColor) hullInst.instanceColor.needsUpdate = true;
+  if (bowInst.instanceColor) bowInst.instanceColor.needsUpdate = true;
+  if (trimInst.instanceColor) trimInst.instanceColor.needsUpdate = true;
+  if (upperInst && upperInst.instanceColor) upperInst.instanceColor.needsUpdate = true;
+
+  [hullInst, bowInst, deckInst, trimInst, cabinInst, glassInst, upperInst, mastInst, spreadInst].forEach((im) => {
+    if (!im) return;
+    im.castShadow = false;
+    im.receiveShadow = true;
+    propsGroup.add(im);
+  });
+
+  marinaFleet = {
+    boats, seaLevel, hullInst, bowInst, deckInst, trimInst, cabinInst, glassInst, upperInst, mastInst, spreadInst,
+    dummy: new THREE.Object3D(),
+  };
+  updateMarinaFleet(0);
+  return n;
+}
+
+function updateMarinaFleet(t) {
+  if (!marinaFleet) return;
+  const { boats, seaLevel, hullInst, bowInst, deckInst, trimInst, cabinInst, glassInst, upperInst, mastInst, spreadInst, dummy } = marinaFleet;
+  const baseY = seaLevel + 0.62;
+  let si = 0, gi = 0, ui = 0, spi = 0;
+
+  for (let i = 0; i < boats.length; i++) {
+    const b = boats[i];
+    const arch = b.arch ?? (b.sail ? 0 : 2);
+    const heave = Math.sin(t * 1.45 + b.phase) * 0.14;
+    const roll = Math.sin(t * 1.15 + b.phase) * 0.03;
+    const pitchB = Math.cos(t * 1.25 + b.phase) * 0.018;
+    const y = baseY + heave;
+    const rotY = b.rotY || 0;
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+
+    const placePart = (inst, idx, fwdOff, yOff, sx, sy, sz) => {
+      dummy.position.set(b.x + cosR * fwdOff, y + yOff, b.z - sinR * fwdOff);
+      dummy.rotation.set(pitchB, rotY, roll);
+      dummy.scale.set(sx, sy, sz);
+      dummy.updateMatrix();
+      inst.setMatrixAt(idx, dummy.matrix);
+    };
+
+    // Main Hull & Tapered Pointed Bow
+    const hullH = arch === 1 ? 1.45 : 1.18;
+    placePart(hullInst, i, -b.len * 0.06, 0, b.len * 0.84, hullH, b.w);
+    placePart(bowInst, i, b.len * 0.42, 0.12, b.len * 0.24, hullH * 0.92, b.w * 0.54);
+
+    // Wood-Plank Deck & Colored Waterline/Gunwale Trim Stripe
+    placePart(deckInst, i, -b.len * 0.04, hullH * 0.52, b.len * 0.80, 0.26, b.w * 0.86);
+    placePart(trimInst, i, -b.len * 0.05, hullH * 0.32, b.len * 0.86, 0.32, b.w * 1.04);
+
+    // Cabin Superstructure (varies by archetype)
+    if (arch === 1) {
+      // Luxury Motor Cruiser: long main deckhouse + tinted bridge glass + raised flybridge!
+      placePart(cabinInst, i, -b.len * 0.08, hullH * 0.5 + 0.65, b.len * 0.52, 1.25, b.w * 0.78);
+      if (glassInst) placePart(glassInst, gi++, b.len * 0.02, hullH * 0.5 + 0.85, b.len * 0.42, 0.58, b.w * 0.82);
+      if (upperInst) placePart(upperInst, ui++, -b.len * 0.14, hullH * 0.5 + 1.55, b.len * 0.34, 0.75, b.w * 0.62);
+    } else if (arch === 2) {
+      // Mid-Size Cabin Boat: forward cabin + shaded stern bimini canopy
+      placePart(cabinInst, i, b.len * 0.08, hullH * 0.5 + 0.52, b.len * 0.36, 0.95, b.w * 0.70);
+      if (upperInst) placePart(upperInst, ui++, -b.len * 0.22, hullH * 0.5 + 1.32, b.len * 0.30, 0.22, b.w * 0.76);
+    } else if (arch === 3) {
+      // Traditional Tunisian Fishing Boat: compact wheelhouse
+      placePart(cabinInst, i, -b.len * 0.16, hullH * 0.5 + 0.45, b.len * 0.26, 0.85, b.w * 0.62);
+    } else {
+      // Sailing Yacht: sleek low cabin hatch + tall slender 10-14 block mast + cross-spreader + boom!
+      placePart(cabinInst, i, -b.len * 0.06, hullH * 0.5 + 0.42, b.len * 0.42, 0.72, b.w * 0.64);
+      if (mastInst) {
+        const mH = clamp(b.len * 1.05, 6.0, 9.5);
+        placePart(mastInst, si++, b.len * 0.06, hullH * 0.5 + mH * 0.5, 0.20, mH, 0.20);
+        if (spreadInst) {
+          // Cross-spreader bar at 68% mast height
+          placePart(spreadInst, spi++, b.len * 0.06, hullH * 0.5 + mH * 0.68, 0.16, 0.16, b.w * 0.92);
+          // Horizontal boom extending aft
+          placePart(spreadInst, spi++, -b.len * 0.16, hullH * 0.5 + 1.85, b.len * 0.44, 0.18, 0.18);
+        }
+      }
+    }
+  }
+  hullInst.instanceMatrix.needsUpdate = true;
+  bowInst.instanceMatrix.needsUpdate = true;
+  deckInst.instanceMatrix.needsUpdate = true;
+  trimInst.instanceMatrix.needsUpdate = true;
+  cabinInst.instanceMatrix.needsUpdate = true;
+  if (glassInst) glassInst.instanceMatrix.needsUpdate = true;
+  if (upperInst) upperInst.instanceMatrix.needsUpdate = true;
+  if (mastInst) mastInst.instanceMatrix.needsUpdate = true;
+  if (spreadInst) spreadInst.instanceMatrix.needsUpdate = true;
+}
+
+function buildAnimatedProps(props, seaLevel) {
+  animatedPropsList = [];
+  for (let i = 0; i < (props || []).length; i++) {
+    const pr = props[i];
+    if (pr.type === "boat") {
+      const mesh = makeBoatMesh(pr.trim || 0x1a5eb2, pr.scale || 1.0);
+      mesh.position.set(pr.x, seaLevel + 0.65, pr.z);
+      mesh.rotation.y = pr.rotY || 0;
+      propsGroup.add(mesh);
+      animatedPropsList.push({ type: "boat", mesh, baseY: seaLevel + 0.65, phase: i * 1.7, rotY: pr.rotY || 0 });
+    } else if (pr.type === "moving_boat") {
+      const mesh = makeBoatMesh(pr.trim || 0x2e7ec6, pr.scale || 0.95);
+      // Subtle white foam wake behind cruising launch
+      const wakeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.48, depthWrite: false });
+      const wake = new THREE.Mesh(new THREE.PlaneGeometry(8.5, 2.4), wakeMat);
+      wake.rotation.x = -Math.PI / 2;
+      wake.position.set(-7.2, 0.28, 0);
+      mesh.add(wake);
+      propsGroup.add(mesh);
+      animatedPropsList.push({
+        type: "moving_boat", mesh, baseY: seaLevel + 0.65,
+        cx: pr.cx, cz: pr.cz, rx: pr.rx || 48, rz: pr.rz || 24, speed: pr.speed || 0.14, phase: pr.phase || 0,
+      });
+    }
+  }
+}
+
+function buildLanternPoints(lanternList) {
+  if (lanternPoints) { propsGroup.remove(lanternPoints); lanternPoints.geometry.dispose(); lanternPoints.material.dispose(); lanternPoints = null; }
+  if (!lanternList || lanternList.length === 0) return;
+
+  const n = lanternList.length;
+  const pos = new Float32Array(n * 3);
+  const col = new Float32Array(n * 3);
+  const size = new Float32Array(n);
+  const blink = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const [x, y, z, r, g, b, sz, bl] = lanternList[i];
+    pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z;
+    col[i * 3] = (r ?? 255) / 255; col[i * 3 + 1] = (g ?? 198) / 255; col[i * 3 + 2] = (b ?? 96) / 255;
+    size[i] = sz ?? 3.2;
+    blink[i] = bl ?? 0;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  geo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+  geo.setAttribute("aBlink", new THREE.BufferAttribute(blink, 1));
+
+  lanternUniforms = {
+    uTime: sharedUniforms.uTime,
+    uNightMix: sharedUniforms.uNightMix,
+    uGoldenMix: sharedUniforms.uGoldenMix,
+    uPixelRatio: { value: currentDPR },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: lanternUniforms,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    vertexShader: `
+      attribute vec3 color;
+      attribute float aSize;
+      attribute float aBlink;
+      uniform float uTime;
+      uniform float uNightMix;
+      uniform float uGoldenMix;
+      uniform float uPixelRatio;
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        vColor = color;
+        float glowLevel = clamp(uNightMix * 1.05 + uGoldenMix * 0.55, 0.0, 1.0);
+        float pulse = aBlink > 0.01 ? (0.25 + 0.75 * pow(0.5 + 0.5 * sin(uTime * aBlink), 4.0)) : (0.9 + 0.1 * sin(uTime * 2.4 + position.x));
+        vAlpha = glowLevel * pulse;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPixelRatio * (300.0 / max(10.0, -mvPos.z)) * (0.65 + 0.55 * glowLevel);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vAlpha;
+      void main() {
+        if (vAlpha < 0.01) discard;
+        float d = length(gl_PointCoord - vec2(0.5));
+        if (d > 0.5) discard;
+        float halo = pow(1.0 - d * 2.0, 2.2);
+        gl_FragColor = vec4(vColor * (1.2 + halo * 0.8), halo * vAlpha);
+      }
+    `,
+  });
+
+  lanternPoints = new THREE.Points(geo, mat);
+  lanternPoints.renderOrder = 4;
+  propsGroup.add(lanternPoints);
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 Binary Decoder (MCAB v7 with Baked Per-Corner Voxel AO)
+// ---------------------------------------------------------------------------
+const shapeTemplateCache = new Map();
+function getShapeTemplate(shape) {
+  if (shapeTemplateCache.has(shape)) return shapeTemplateCache.get(shape);
+  const geo = geometryForShape(shape);
+  const tpl = {
+    pos: geo.attributes.position.array,
+    norm: geo.attributes.normal.array,
+    uv: geo.attributes.uv.array,
+    idx: geo.index ? geo.index.array : null,
+    vCount: geo.attributes.position.array.length / 3,
+  };
+  shapeTemplateCache.set(shape, tpl);
+  return tpl;
+}
+
+function makeTier1Material(p, shapeHint) {
+  const shape = shapeHint || p.shape || "cube";
+  const tex = makePixelTexture(p.id, p.color, shape);
+  const isGlass = p.id === "glass" || p.id === "glass_pane" || p.id === "shop_glass";
+  const isLeaves = p.id.includes("leaves") || p.id.includes("foliage") || p.id.startsWith("bougainvillea");
+  const isFence = (p.id === "iron_bars" || p.id === "wrought_iron" || p.id === "blue_fence") && shape === "fence";
+  const isMashrabiya = p.id === "mashrabiya" || p.id === "mashrabiya_cedar";
+  const isClock = shape === "clock_face";
+
+  const isAlphaCutout = isLeaves || isFence || isMashrabiya || isClock;
+  const matOpts = {
+    map: tex,
+    vertexColors: true,
+    transparent: isGlass || isAlphaCutout,
+    alphaTest: isAlphaCutout ? 0.35 : 0,
+    opacity: isGlass ? (p.id === "shop_glass" ? 0.85 : 0.68) : 1.0,
+    roughness: isGlass ? 0.18 : 0.90,
+    metalness: p.id === "gold_block" ? 0.55 : (p.id === "wrought_iron" ? 0.35 : 0.03),
+    side: isAlphaCutout ? THREE.DoubleSide : THREE.FrontSide,
+  };
+  if (p.emissive) {
+    matOpts.emissive = new THREE.Color(isClock ? 0xfff3d1 : 0xffb84d);
+    matOpts.emissiveIntensity = isClock ? 0.45 : 0.65;
+  }
+  const mat = new THREE.MeshStandardMaterial(matOpts);
+  injectWorldShaders(mat, { cloudShadow: !p.emissive });
+  if (p.emissive) emissiveMaterials.push({ mat, isClock });
+  return mat;
+}
+
+function appendGreedyQuad(b, dir, s, u, v, w, h, aoKey) {
+  const base = b.pos.length / 3;
+  let nx = 0, ny = 0, nz = 0;
+  let x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3;
+
+  if (dir === 0) { ny = 1; x0 = u; y0 = s + 1; z0 = v + h; x1 = u + w; y1 = s + 1; z1 = v + h; x2 = u + w; y2 = s + 1; z2 = v; x3 = u; y3 = s + 1; z3 = v; }
+  else if (dir === 1) { ny = -1; x0 = u; y0 = s; z0 = v; x1 = u + w; y1 = s; z1 = v; x2 = u + w; y2 = s; z2 = v + h; x3 = u; y3 = s; z3 = v + h; }
+  else if (dir === 2) { nx = 1; x0 = s + 1; y0 = v; z0 = u + w; x1 = s + 1; y1 = v; z1 = u; x2 = s + 1; y2 = v + h; z2 = u; x3 = s + 1; y3 = v + h; z3 = u + w; }
+  else if (dir === 3) { nx = -1; x0 = s; y0 = v; z0 = u; x1 = s; y1 = v; z1 = u + w; x2 = s; y2 = v + h; z2 = u + w; x3 = s; y3 = v + h; z3 = u; }
+  else if (dir === 4) { nz = 1; x0 = u; y0 = v; z0 = s + 1; x1 = u + w; y1 = v; z1 = s + 1; x2 = u + w; y2 = v + h; z2 = s + 1; x3 = u; y3 = v + h; z3 = s + 1; }
+  else { nz = -1; x0 = u + w; y0 = v; z0 = s; x1 = u; y1 = v; z1 = s; x2 = u; y2 = v + h; z2 = s; x3 = u + w; y3 = v + h; z3 = s; }
+
+  const a0 = aoKey & 3, a1 = (aoKey >> 2) & 3, a2 = (aoKey >> 4) & 3, a3 = (aoKey >> 6) & 3;
+  const c0 = AO_CURVE[a0], c1 = AO_CURVE[a1], c2 = AO_CURVE[a2], c3 = AO_CURVE[a3];
+  b.pos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3);
+  b.norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
+  b.uv.push(0, 0, w, 0, w, h, 0, h);
+  b.col.push(c0, c0, c0, c1, c1, c1, c2, c2, c2, c3, c3, c3);
+  if (a0 + a2 > a1 + a3) b.idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);
+  else b.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+}
+
+function appendTemplate(b, tpl, tx, ty, tz, scale, rotSteps) {
+  const base = b.pos.length / 3;
+  const cos = rotSteps === 0 ? 1 : (rotSteps === 2 ? -1 : 0);
+  const sin = rotSteps === 1 ? 1 : (rotSteps === 3 ? -1 : 0);
+  const p = tpl.pos, n = tpl.norm, uv = tpl.uv;
+  for (let i = 0; i < p.length; i += 3) {
+    const px = p[i] * scale, py = p[i + 1] * scale, pz = p[i + 2] * scale;
+    b.pos.push(px * cos + pz * sin + tx, py + ty, -px * sin + pz * cos + tz);
+    b.norm.push(n[i] * cos + n[i + 2] * sin, n[i + 1], -n[i] * sin + n[i + 2] * cos);
+    const sh = py < 0 ? 0.90 : 1.0;
+    b.col.push(sh, sh, sh);
+  }
+  for (let i = 0; i < uv.length; i++) b.uv.push(uv[i]);
+  if (tpl.idx) for (let i = 0; i < tpl.idx.length; i++) b.idx.push(base + tpl.idx[i]);
+  else for (let i = 0; i < tpl.vCount; i++) b.idx.push(base + i);
+}
+
+// ---------------------------------------------------------------------------
+// Camera State: Opening View, Bookmarks (1-6), Reset (R), Cinematic Flyover (C)
+// ---------------------------------------------------------------------------
+let defaultCamPos = new THREE.Vector3(40, 48, 260);
+let defaultCamTarget = new THREE.Vector3(104, 24, 104);
+let cameraBookmarks = [];
+let flyoverWaypoints = [];
+let flyoverActive = false;
+let flyoverT = 0;
+let flyoverPosCurve = null;
+let flyoverLookCurve = null;
+let glideAnim = null; // { startPos, endPos, startLook, endLook, t, dur }
+
+let worldCenter = new THREE.Vector3(104, 16, 104);
+let shadowSpan = 260;
+let baseFlySpeed = 28;
+
+// Time-of-Day smooth interpolation state (0=Day, 1=Golden Hour, 2=Night)
+let todIndex = 0;
+let todCurrent = 0;
+let todTarget = 0;
+let shadowRebakePending = false;
+
+function applyLightingFromTOD(todVal, rebake = false) {
+  const i0 = Math.floor(todVal) % 3;
+  const i1 = (i0 + 1) % 3;
+  const f = todVal - Math.floor(todVal);
+  const p0 = TOD_PRESETS[i0], p1 = TOD_PRESETS[i1];
+
+  skyUniforms.uTopColor.value.copy(p0.skyTop).lerp(p1.skyTop, f);
+  skyUniforms.uMidColor.value.copy(p0.skyMid).lerp(p1.skyMid, f);
+  skyUniforms.uHorizonColor.value.copy(p0.horizon).lerp(p1.horizon, f);
+  scene.background.copy(skyUniforms.uHorizonColor.value);
+  scene.fog.color.copy(skyUniforms.uHorizonColor.value);
+  oceanUniforms.uHorizonColor.value.copy(skyUniforms.uHorizonColor.value);
+
+  const nm = p0.nightMix + (p1.nightMix - p0.nightMix) * f;
+  const gm = p0.goldenMix + (p1.goldenMix - p0.goldenMix) * f;
+  sharedUniforms.uNightMix.value = nm;
+  sharedUniforms.uGoldenMix.value = gm;
+  skyUniforms.uNightMix.value = nm;
+  skyUniforms.uGoldenMix.value = gm;
+
+  sunLight.color.copy(p0.sunCol).lerp(p1.sunCol, f);
+  sunLight.intensity = p0.sunInt + (p1.sunInt - p0.sunInt) * f;
+  hemiLight.color.copy(p0.hemiSky).lerp(p1.hemiSky, f);
+  hemiLight.groundColor.copy(p0.hemiGnd).lerp(p1.hemiGnd, f);
+  hemiLight.intensity = p0.hemiInt + (p1.hemiInt - p0.hemiInt) * f;
+  renderer.toneMappingExposure = p0.exposure + (p1.exposure - p0.exposure) * f;
+  if (deepFloorMesh) deepFloorMesh.material.color.copy(p0.floorCol).lerp(p1.floorCol, f);
+
+  const elev = THREE.MathUtils.degToRad(p0.elev + (p1.elev - p0.elev) * f);
+  const azim = THREE.MathUtils.degToRad(p0.azim + (p1.azim - p0.azim) * f);
+  const sunDir = new THREE.Vector3(
+    Math.cos(elev) * Math.sin(azim),
+    Math.sin(elev),
+    Math.cos(elev) * Math.cos(azim)
+  ).normalize();
+  skyUniforms.uSunDir.value.copy(sunDir);
+  oceanUniforms.uSunDir.value.copy(sunDir);
+
+  const sunDist = shadowSpan * 1.45;
+  sunLight.position.set(
+    worldCenter.x + sunDir.x * sunDist,
+    Math.max(25, sunDir.y * sunDist),
+    worldCenter.z + sunDir.z * sunDist
+  );
+  sunLight.target.position.copy(worldCenter);
+  sunLight.target.updateMatrixWorld();
+
+  emissiveMaterials.forEach(({ mat, isClock }) => {
+    mat.emissiveIntensity = isClock ? (0.45 + nm * 0.75) : (0.55 + nm * 1.25 + gm * 0.45);
+  });
+
+  if (rebake) renderer.shadowMap.needsUpdate = true;
+}
+
+function buildSceneFromBinary(arrayBuf) {
+  const tStart = performance.now();
+  const dv = new DataView(arrayBuf);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== "MCAB") throw new Error("Invalid binary payload magic: " + magic);
+
+  const headerLen = dv.getUint32(4, true);
+  const header = JSON.parse(new TextDecoder("utf-8").decode(new Uint8Array(arrayBuf, 8, headerLen)));
+  let offset = 8 + headerLen;
+
+  const [W, H, D] = header.size || [192, 80, 192];
+  const palette = header.palette || [];
+  const shapesList = header.shapes || [];
+  const hasAO = (header.v || 5) >= 6;
+  const quadStride = hasAO ? 9 : 8;
+  const seaLevel = header.seaLevel ?? 6;
+  const exp = header.worldExpansion || null;
+
+  worldCenter.set(W * 0.5, H * 0.16, D * 0.5);
+
+  // --- TIER 1: Handcrafted Hero Core ---
+  const builders = new Map();
+  function getBuilder(pidx, shapeHint) {
+    const key = `${pidx}|${shapeHint}`;
+    let b = builders.get(key);
+    if (!b) { b = { pidx, shapeHint, pos: [], norm: [], uv: [], col: [], idx: [] }; builders.set(key, b); }
+    return b;
+  }
+
+  for (const [pidx, dir, count] of header.quadGroups || []) {
+    const b = getBuilder(pidx, "cube");
+    for (let i = 0; i < count; i++) {
+      const s = dv.getUint16(offset, true);
+      const u = dv.getUint16(offset + 2, true);
+      const v = dv.getUint16(offset + 4, true);
+      const w = dv.getUint8(offset + 6);
+      const h = dv.getUint8(offset + 7);
+      const aoKey = hasAO ? dv.getUint8(offset + 8) : 0;
+      offset += quadStride;
+      appendGreedyQuad(b, dir, s, u, v, w, h, aoKey);
+    }
+  }
+
+  const ncCount = header.nonCubeCount || 0;
+  for (let i = 0; i < ncCount; i++) {
+    const x = dv.getUint16(offset, true);
+    const y = dv.getUint16(offset + 2, true);
+    const z = dv.getUint16(offset + 4, true);
+    const pidx = dv.getUint8(offset + 6);
+    const shId = dv.getUint8(offset + 7);
+    const facing = dv.getUint8(offset + 8);
+    offset += 9;
+    const shName = shapesList[shId] || "cube";
+    const matHint = (shName === "fence" || shName === "clock_face" || shName === "sign_plate" || shName === "lantern") ? shName : "cube";
+    const b = getBuilder(pidx, matHint);
+    appendTemplate(b, getShapeTemplate(shName), x + 0.5, y + 0.5 + yOffsetForShape(shName), z + 0.5, 1.0, facing & 3);
+  }
+
+  builders.forEach(({ pidx, shapeHint, pos, norm, uv, col, idx }) => {
+    if (idx.length === 0) return;
+    const p = palette[pidx];
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute("normal", new THREE.Float32BufferAttribute(norm, 3));
+    geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+    geo.setIndex(idx);
+    geo.computeBoundingSphere();
+
+    const mat = makeTier1Material(p, shapeHint);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = !p.transparent && shapeHint !== "clock_face";
+    mesh.receiveShadow = true;
+    worldGroup.add(mesh);
+  });
+
+  // --- TIER 2 & TIER 3 Procedural Expansion ---
+  let t2Stats = { tier2Houses: 0, tier2Trees: 0 };
+  let t2TerrainTris = 0;
+  if (exp) {
+    t2TerrainTris = buildTier2Terrain(exp, W, D);
+    t2Stats = buildTier2CityAndFoliage(exp, W, D);
+    if (exp.distant_horizon) buildTier3Horizon(exp.distant_horizon, W * 0.5, D * 0.5, seaLevel);
+  }
+
+  // --- Shoreline Depth Pass + Infinite Ocean / Land Horizon ---
+  const worldSpan = exp ? (exp.world_extent || 760) : Math.max(W, D);
+  const fogDensity = (exp && exp.archetype === "peninsula")
+    ? 0.00112
+    : Math.min(0.00125, Math.max(0.00072, 0.56 / worldSpan));
+  scene.fog.density = fogDensity;
+  oceanUniforms.uFogDensity.value = fogDensity;
+  if (header.harborSpec && Array.isArray(header.harborSpec.basin_bounds)) {
+    const bb = header.harborSpec.basin_bounds;
+    oceanUniforms.uBasinBounds.value.set(bb[0], bb[1], bb[2], bb[3]);
+  }
+  if (header.harborSpec && Array.isArray(header.harborSpec.basin_ellipse)) {
+    const be = header.harborSpec.basin_ellipse;
+    oceanUniforms.uBasinEllipse.value.set(be[0], be[1], be[2], be[3]);
+  }
+
+  setupHorizon(header.horizon || "land", seaLevel, W * 0.5, D * 0.5);
+  if (header.horizon === "ocean") {
+    renderShorelineDepthPass(worldGroup, W * 0.5, D * 0.5, Math.max(1080, worldSpan), seaLevel);
+  }
+
+  // --- Instanced Marina Fleet, Animated Props & Night Mode Lantern Sprites ---
+  const mooredCount = buildMarinaFleet(header.harborSpec, seaLevel);
+  buildAnimatedProps(header.animatedProps || [], seaLevel);
+  buildLanternPoints(header.lanternPositions || []);
+
+  // --- Fit Baked Static Shadow Frustum over Central Mountain + Flank Terraces ---
+  shadowSpan = Math.max(220, Math.min(440, Math.max(W, D) * 1.85));
+  const sHalf = shadowSpan * 0.55;
+  sunLight.shadow.camera.left = -sHalf;
+  sunLight.shadow.camera.right = sHalf;
+  sunLight.shadow.camera.top = sHalf;
+  sunLight.shadow.camera.bottom = -sHalf;
+  sunLight.shadow.camera.far = shadowSpan * 3.8;
+  sunLight.shadow.camera.updateProjectionMatrix();
+  scene.add(sunLight.target);
+  controls.maxDistance = Math.max(680, worldSpan * 0.92);
+
+  applyLightingFromTOD(0, true); // Bake static shadows ONCE at startup!
+
+  // --- Opening Camera, Bookmarks (1-6) & Cinematic Flyover (C) ---
+  baseFlySpeed = Math.max(20, Math.min(46, Math.round(worldSpan * 0.055)));
+  if (Array.isArray(header.cameraPos) && Array.isArray(header.cameraTarget)) {
+    defaultCamPos.set(header.cameraPos[0], header.cameraPos[1], header.cameraPos[2]);
+    defaultCamTarget.set(header.cameraTarget[0], header.cameraTarget[1], header.cameraTarget[2]);
+  } else {
+    defaultCamPos.set(W * 0.1, Math.max(42, H * 0.55), D * 1.15);
+    defaultCamTarget.set(W * 0.5, H * 0.25, D * 0.5);
+  }
+  camera.position.copy(defaultCamPos);
+  controls.target.copy(defaultCamTarget);
+  controls.update();
+
+  cameraBookmarks = header.cameraBookmarks || [];
+  flyoverWaypoints = header.flyoverWaypoints || [];
+  if (flyoverWaypoints.length >= 2) {
+    flyoverPosCurve = new THREE.CatmullRomCurve3(flyoverWaypoints.map((w) => new THREE.Vector3(w[0], w[1], w[2])), true);
+    flyoverLookCurve = new THREE.CatmullRomCurve3(flyoverWaypoints.map((w) => new THREE.Vector3(w[3], w[4], w[5])), true);
+  }
+
+  window.__MC_STATS = {
+    buildMs: Math.round(performance.now() - tStart),
+    tier1Quads: header.stats?.greedyQuads || 0,
+    tier1NonCubes: header.stats?.nonCubes || 0,
+    tier2TerrainTris: Math.round(t2TerrainTris),
+    tier2Houses: t2Stats.tier2Houses,
+    tier2Trees: t2Stats.tier2Trees,
+    marinaBoats: mooredCount,
+    lanternSprites: (header.lanternPositions || []).length,
+    animatedProps: animatedPropsList.length,
+    drawCalls: worldGroup.children.length + propsGroup.children.length + 2,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Silent Controls: Orbit (Default), F (Free-Flight), N (TOD), C (Flyover), 1-6, R
+// ---------------------------------------------------------------------------
+let mode = "orbit";
+const keys = new Set();
+let yaw = 0, pitch = 0;
+let isDraggingLook = false;
+let prevMouse = { x: 0, y: 0 };
+let lastActiveTime = performance.now();
+
+function markActive() { lastActiveTime = performance.now(); }
+
+function cancelAutoMotion() {
+  flyoverActive = false;
+  glideAnim = null;
+}
+
+function setMode(newMode) {
+  cancelAutoMotion();
+  mode = newMode;
+  markActive();
+  if (mode === "fly") {
+    controls.enabled = false;
+    const euler = new THREE.Euler().setFromQuaternion(camera.quaternion, "YXZ");
+    yaw = euler.y;
+    pitch = clamp(euler.x, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
+  } else {
+    if (document.pointerLockElement) document.exitPointerLock();
+    controls.enabled = true;
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir);
+    controls.target.copy(camera.position).addScaledVector(dir, 22);
+    controls.update();
+  }
+}
+
+function startGlide(posArr, lookArr) {
+  if (mode === "fly") setMode("orbit");
+  flyoverActive = false;
+  markActive();
+  glideAnim = {
+    startPos: camera.position.clone(),
+    endPos: new THREE.Vector3(posArr[0], posArr[1], posArr[2]),
+    startLook: controls.target.clone(),
+    endLook: new THREE.Vector3(lookArr[0], lookArr[1], lookArr[2]),
+    t: 0,
+    dur: 1.35,
+  };
+}
+
+window.addEventListener("keydown", (e) => {
+  markActive();
+  if (e.code === "KeyF" && !e.repeat) { setMode(mode === "orbit" ? "fly" : "orbit"); return; }
+  if (e.code === "KeyN" && !e.repeat) {
+    todIndex = (todIndex + 1) % 3;
+    todTarget = todIndex;
+    shadowRebakePending = true;
+    return;
+  }
+  if (e.code === "KeyC" && !e.repeat && flyoverPosCurve) {
+    if (mode === "fly") setMode("orbit");
+    glideAnim = null;
+    flyoverActive = !flyoverActive;
+    return;
+  }
+  if (e.code === "KeyR" && !e.repeat) {
+    startGlide([defaultCamPos.x, defaultCamPos.y, defaultCamPos.z], [defaultCamTarget.x, defaultCamTarget.y, defaultCamTarget.z]);
+    return;
+  }
+  if (/^Digit[1-6]$/.test(e.code) && !e.repeat) {
+    const idx = Number(e.code.charAt(5)) - 1;
+    if (cameraBookmarks[idx]) {
+      const b = cameraBookmarks[idx];
+      startGlide([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
+    }
+    return;
+  }
+  if (flyoverActive) cancelAutoMotion();
+  keys.add(e.code);
+});
+window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+renderer.domElement.addEventListener("pointerdown", () => { markActive(); if (flyoverActive || glideAnim) cancelAutoMotion(); });
+renderer.domElement.addEventListener("wheel", () => { markActive(); if (flyoverActive || glideAnim) cancelAutoMotion(); }, { passive: true });
+controls.addEventListener("change", markActive);
+
+renderer.domElement.addEventListener("mousedown", (e) => {
+  if (mode === "fly" && e.button === 0) {
+    isDraggingLook = true;
+    prevMouse = { x: e.clientX, y: e.clientY };
+  }
+});
+window.addEventListener("mouseup", () => { isDraggingLook = false; });
+window.addEventListener("mousemove", (e) => {
+  if (mode !== "fly") return;
+  let dx = 0, dy = 0;
+  if (document.pointerLockElement === renderer.domElement) { dx = e.movementX; dy = e.movementY; }
+  else if (isDraggingLook) { dx = e.clientX - prevMouse.x; dy = e.clientY - prevMouse.y; prevMouse = { x: e.clientX, y: e.clientY }; }
+  else return;
+  markActive();
+  yaw -= dx * 0.0032;
+  pitch = clamp(pitch - dy * 0.0032, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
+  camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, "YXZ"));
+});
+
+renderer.domElement.addEventListener("wheel", (e) => {
+  if (mode !== "fly") return;
+  e.preventDefault();
+  const forward = new THREE.Vector3();
+  camera.getWorldDirection(forward);
+  camera.position.addScaledVector(forward, (e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 8 : 3.5));
+}, { passive: false });
+
+// ---------------------------------------------------------------------------
+// Load Embedded Binary Build
+// ---------------------------------------------------------------------------
+async function decodeEmbeddedBinary(b64Text) {
+  const binStr = atob(b64Text.trim());
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  const ds = new DecompressionStream("gzip");
+  return await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
+}
+
+async function initBuild() {
+  const embeddedEl = document.getElementById("embedded-build");
+  if (!embeddedEl || !embeddedEl.textContent.trim()) return;
+  try {
+    const arrayBuf = await decodeEmbeddedBinary(embeddedEl.textContent);
+    buildSceneFromBinary(arrayBuf);
+  } catch (err) {
+    console.error("Failed to decode embedded build:", err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Animation Loop: Idle 24 FPS Throttling + Dynamic DPR Scaling + Living World
+// ---------------------------------------------------------------------------
+const moveDir = new THREE.Vector3();
+const forwardVec = new THREE.Vector3();
+const rightVec = new THREE.Vector3();
+let lastFrameMs = performance.now();
+let lastRenderMs = 0;
+let slowFrames = 0;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+
+  const isInteracting = (now - lastActiveTime) < 1800 || keys.size > 0 || flyoverActive || glideAnim !== null || Math.abs(todTarget - todCurrent) > 0.002;
+  // Smooth idle throttling (~24 FPS when still, locked 60 FPS during motion)
+  if (!isInteracting && (now - lastRenderMs) < 41) return;
+
+  const dt = Math.min((now - lastFrameMs) * 0.001, 0.08);
+  lastFrameMs = now;
+  lastRenderMs = now;
+  sharedUniforms.uTime.value += dt;
+
+  // Dynamic DPR scaling during active motion to keep navigation stutter-free
+  if (isInteracting && dt > 0.028) {
+    slowFrames++;
+    if (slowFrames > 18) {
+      slowFrames = 0;
+      if (bloomEnabled) {
+        bloomEnabled = false;
+      } else if (currentDPR > 1.0) {
+        currentDPR = Math.max(1.0, Math.round((currentDPR - 0.25) * 4) / 4);
+        renderer.setPixelRatio(currentDPR);
+        composer.setPixelRatio(currentDPR);
+        if (lanternUniforms) lanternUniforms.uPixelRatio.value = currentDPR;
+      }
+    }
+  } else {
+    slowFrames = Math.max(0, slowFrames - 1);
+  }
+
+  // Smooth Day -> Golden Hour -> Night transition (with single shadow re-bake on settle)
+  if (Math.abs(todTarget - todCurrent) > 0.001) {
+    let diff = todTarget - todCurrent;
+    if (diff < -1.5) diff += 3.0;
+    const step = Math.sign(diff) * Math.min(Math.abs(diff), dt * 0.85);
+    todCurrent = (todCurrent + step + 3.0) % 3.0;
+    if (Math.abs(todTarget - todCurrent) < 0.005 || Math.abs(todTarget - todCurrent - 3.0) < 0.005) {
+      todCurrent = todTarget;
+      applyLightingFromTOD(todCurrent, true);
+      shadowRebakePending = false;
+    } else {
+      applyLightingFromTOD(todCurrent, false);
+    }
+  } else if (shadowRebakePending) {
+    applyLightingFromTOD(todCurrent, true);
+    shadowRebakePending = false;
+  }
+
+  // Camera movement (Flyover / Bookmark Glide / Orbit / WASD Free-Flight)
+  if (flyoverActive && flyoverPosCurve && flyoverLookCurve) {
+    flyoverT = (flyoverT + dt * 0.018) % 1.0;
+    camera.position.copy(flyoverPosCurve.getPointAt(flyoverT));
+    controls.target.copy(flyoverLookCurve.getPointAt(flyoverT));
+    camera.lookAt(controls.target);
+  } else if (glideAnim) {
+    glideAnim.t = Math.min(1, glideAnim.t + dt / glideAnim.dur);
+    const e = glideAnim.t * glideAnim.t * (3 - 2 * glideAnim.t);
+    camera.position.lerpVectors(glideAnim.startPos, glideAnim.endPos, e);
+    controls.target.lerpVectors(glideAnim.startLook, glideAnim.endLook, e);
+    controls.update();
+    if (glideAnim.t >= 1) glideAnim = null;
+  } else if (mode === "orbit") {
+    controls.update();
+  } else {
+    camera.getWorldDirection(forwardVec);
+    rightVec.crossVectors(forwardVec, camera.up).normalize();
+    moveDir.set(0, 0, 0);
+    if (keys.has("KeyW") || keys.has("ArrowUp")) moveDir.add(forwardVec);
+    if (keys.has("KeyS") || keys.has("ArrowDown")) moveDir.sub(forwardVec);
+    if (keys.has("KeyD") || keys.has("ArrowRight")) moveDir.add(rightVec);
+    if (keys.has("KeyA") || keys.has("ArrowLeft")) moveDir.sub(rightVec);
+    if (keys.has("KeyE") || keys.has("Space")) moveDir.y += 1;
+    if (keys.has("KeyQ") || keys.has("ControlLeft")) moveDir.y -= 1;
+    const hasHoriz = moveDir.lengthSq() > 0;
+    const shiftHeld = keys.has("ShiftLeft") || keys.has("ShiftRight");
+    if (moveDir.lengthSq() > 0) {
+      moveDir.normalize();
+      const boost = shiftHeld && hasHoriz ? 2.6 : 1.0;
+      camera.position.addScaledVector(moveDir, baseFlySpeed * boost * dt);
+    }
+  }
+
+  // Animate moored marina fleet, bobbing boats & cruising harbor launches
+  const t = sharedUniforms.uTime.value;
+  updateMarinaFleet(t);
+  for (let i = 0; i < animatedPropsList.length; i++) {
+    const ap = animatedPropsList[i];
+    if (ap.type === "boat") {
+      ap.mesh.position.y = ap.baseY + Math.sin(t * 1.6 + ap.phase) * 0.24;
+      ap.mesh.rotation.z = Math.sin(t * 1.2 + ap.phase) * 0.045;
+      ap.mesh.rotation.x = Math.cos(t * 1.4 + ap.phase) * 0.03;
+    } else if (ap.type === "moving_boat") {
+      const ang = t * ap.speed + ap.phase;
+      const nx = ap.cx + Math.cos(ang) * ap.rx;
+      const nz = ap.cz + Math.sin(ang) * ap.rz;
+      const vx = -Math.sin(ang) * ap.rx;
+      const vz = Math.cos(ang) * ap.rz;
+      ap.mesh.position.set(nx, ap.baseY + Math.sin(t * 2.1) * 0.16, nz);
+      ap.mesh.rotation.y = Math.atan2(-vz, vx);
+      ap.mesh.rotation.z = Math.sin(t * 1.8) * 0.035;
+    }
+  }
+
+  skyDome.position.copy(camera.position);
+
+  // Use selective bloom gently during Golden Hour & Night; direct render in crisp Day mode
+  const useBloom = bloomEnabled && (sharedUniforms.uNightMix.value > 0.08 || sharedUniforms.uGoldenMix.value > 0.08);
+  if (useBloom) {
+    bloomPass.strength = 0.22 * sharedUniforms.uGoldenMix.value + 0.34 * sharedUniforms.uNightMix.value;
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+  }
+}
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  bloomPass.setSize(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5));
+});
+
+initBuild();
+requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
